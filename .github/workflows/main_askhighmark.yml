@@ -1,6 +1,3 @@
-
-# Build and deploy Python app to Azure Web App - askhighmark
-
 name: Build and deploy Python app to Azure Web App - askhighmark
 
 on:
