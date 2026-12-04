@@ -19,6 +19,8 @@ DEFAULT_MESSAGES = {
     "timeout": "The analysis took too long to complete. Try narrowing the property selection or simplifying your query.",
     "save_not_configured": "Saving is not configured on the backend.",
     "save_failed": "The response could not be saved to the configured destination.",
+    "too_large": "This conversation is too large to keep in the history.",
+    "history_unavailable": "History storage is unavailable right now. Please try again shortly.",
     "upstream_unavailable": "A data source needed for this request is temporarily unavailable. Please try again shortly.",
     "internal_error": "The property analysis failed unexpectedly.",
 }

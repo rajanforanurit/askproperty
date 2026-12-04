@@ -1,6 +1,7 @@
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from typing import Optional
 
 import pandas as pd
@@ -428,16 +429,57 @@ def _latest_month(keys: list, view: Optional[str] = None) -> Optional[int]:
     return None
 
 
+def _shift_month(month_key: int, delta: int) -> int:
+    index = (month_key // 100) * 12 + (month_key % 100) - 1 + delta
+    return (index // 12) * 100 + (index % 12) + 1
+
+
+def _closed_month_cutoff(today: Optional[date] = None) -> int:
+    """Latest month that can be a completed accounting period today.
+
+    FIN_LAST_CLOSED_MONTH (YYYYMM) pins it explicitly; otherwise the current calendar month and the
+    FIN_CLOSE_LAG_MONTHS - 1 months before it are treated as still open.
+    """
+    pinned = settings.FIN_LAST_CLOSED_MONTH
+    if pinned:
+        try:
+            return _validate_month(pinned, "FIN_LAST_CLOSED_MONTH")
+        except ValueError:
+            logger.warning("Ignoring FIN_LAST_CLOSED_MONTH=%r: not a YYYYMM month", pinned)
+    today = today or date.today()
+    current = today.year * 100 + today.month
+    return _shift_month(current, -max(0, settings.FIN_CLOSE_LAG_MONTHS))
+
+
+def last_closed_month(keys: Optional[list] = None, view: Optional[str] = None) -> Optional[int]:
+    """Most recent completed accounting period that has posted data."""
+    latest = _latest_month(keys or [], view)
+    if latest is None:
+        return None
+    return min(latest, _closed_month_cutoff())
+
+
 def _resolve_period(keys: list, ym_from, ym_to, view: Optional[str] = None):
+    """Period of the expense report.
+
+    No period asked for: the trailing FIN_DEFAULT_PERIOD_MONTHS (12 = T12) completed accounting periods, ending at
+    the last closed month with data. FIN_DEFAULT_PERIOD_MONTHS=0 restores the old year-to-date default.
+    Only an end month given: year to date through that month (unchanged).
+    """
     ym_from = _validate_month(ym_from, "year_month_from") if ym_from is not None else None
     ym_to = _validate_month(ym_to, "year_month_to") if ym_to is not None else None
 
+    default_period = ym_from is None and ym_to is None
     if ym_to is None:
-        ym_to = _latest_month(keys, view)
+        ym_to = last_closed_month(keys, view) if default_period else _latest_month(keys, view)
         if ym_to is None:
             return None
     if ym_from is None:
-        ym_from = (ym_to // 100) * 100 + 1
+        months = settings.FIN_DEFAULT_PERIOD_MONTHS
+        if default_period and months > 0:
+            ym_from = _shift_month(ym_to, -(months - 1))
+        else:
+            ym_from = (ym_to // 100) * 100 + 1
     if ym_from > ym_to:
         raise ValueError("year_month_from must not be later than year_month_to.")
     return ym_from, ym_to

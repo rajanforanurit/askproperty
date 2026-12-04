@@ -4,3 +4,6 @@ __pycache__/
 venv/
 .vscode/
 .env.example
+
+# Local conversation history (HISTORY_DIR default when not on Azure)
+data/

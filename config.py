@@ -60,11 +60,35 @@ class Settings:
     # Optional: only accept expense accounts whose hierarchy path contains this text (e.g. "OPERATING EXPENSE").
     OPEX_ROOT_FILTER: str = os.getenv("OPEX_ROOT_FILTER", "").strip()
 
+    # Expense report period when none is asked for: the trailing N completed accounting periods (12 = T12).
+    # 0 = the old default (year to date).
+    FIN_DEFAULT_PERIOD_MONTHS: int = int(os.getenv("FIN_DEFAULT_PERIOD_MONTHS", "12"))
+    # Months at the end of the calendar that are still open: 1 = the current month is never treated as closed.
+    FIN_CLOSE_LAG_MONTHS: int = int(os.getenv("FIN_CLOSE_LAG_MONTHS", "1"))
+    # Optional YYYYMM pin for the last closed accounting month (overrides the lag rule), e.g. 202609.
+    FIN_LAST_CLOSED_MONTH: str = os.getenv("FIN_LAST_CLOSED_MONTH", "").strip()
+
     CACHE_TTL_SECONDS: int = int(os.getenv("CACHE_TTL_SECONDS", "900"))
     FINANCIAL_CACHE_TTL_SECONDS: int = int(os.getenv("FINANCIAL_CACHE_TTL_SECONDS", "900"))
     FINANCIAL_CACHE_MAX_ENTRIES: int = int(os.getenv("FINANCIAL_CACHE_MAX_ENTRIES", "256"))
 
     ACTIVE_STATUSES: list = os.getenv("ACTIVE_STATUSES", "Active,Stabilizing,Lease-Up").split(",")
+
+    # Comps are residential only. Properties whose AssetType looks non-residential are dropped when the property
+    # table is loaded, so they never appear in searches, nearby lists, area results or comparisons.
+    RESIDENTIAL_ONLY: bool = os.getenv("RESIDENTIAL_ONLY", "true").strip().lower() in ("1", "true", "yes", "on")
+    # Optional allow-list of AssetType values (comma separated, case-insensitive). When set, ONLY these are kept.
+    RESIDENTIAL_ASSET_TYPES: list = [
+        v.strip().lower() for v in os.getenv("RESIDENTIAL_ASSET_TYPES", "").split(",") if v.strip()
+    ]
+    # Words that mark an AssetType as non-residential (whole-word match), used when no allow-list is set.
+    NON_RESIDENTIAL_ASSET_KEYWORDS: list = [
+        v.strip().lower() for v in os.getenv(
+            "NON_RESIDENTIAL_ASSET_KEYWORDS",
+            "retail,office,commercial,industrial,warehouse,land,hotel,hospitality,parking,storage,self storage,"
+            "medical,flex,data center,restaurant,shopping,mall,manufacturing,lab,laboratory",
+        ).split(",") if v.strip()
+    ]
 
     DEFAULT_NEARBY_COUNT: int = int(os.getenv("DEFAULT_NEARBY_COUNT", "5"))
     MAX_NEARBY_COUNT: int = int(os.getenv("MAX_NEARBY_COUNT", "20"))
@@ -87,13 +111,17 @@ class Settings:
     ASK_AI_ENDPOINT: str = os.getenv("ASK_AI_ENDPOINT", "")
     ASK_AI_API_KEY: str = os.getenv("ASK_AI_API_KEY", "")
     ASK_AI_MODEL_NAME: str = os.getenv("ASK_AI_MODEL_NAME", "")
-    ASK_AI_TIMEOUT_SECONDS: int = int(os.getenv("ASK_AI_TIMEOUT_SECONDS", "30"))
+    # Longest wait for the model's answer. Kept well under the visual's 60 second limit, so a slow model falls
+    # back to the rule-based reader (or a clear error) instead of the request timing out in the visual.
+    ASK_AI_TIMEOUT_SECONDS: int = min(45, int(os.getenv("ASK_AI_TIMEOUT_SECONDS", "25")))
     ASK_AI_MAX_TOKENS: int = int(os.getenv("ASK_AI_MAX_TOKENS", "1500"))
     # Optional JSON merged into the model request, e.g. {"reasoning_effort":"low"} or
     # {"response_format":{"type":"json_object"}}. Empty = send nothing extra (previous behaviour).
     ASK_AI_EXTRA_PARAMS: str = os.getenv("ASK_AI_EXTRA_PARAMS", "").strip()
     # How the model is asked for structured output: "prompt" (JSON described in the prompt, validated by the
     # backend; works with any model), "json_object" (response_format) or "tools" (forced function call).
+    # When the model is unreachable, answer common comp questions with a small rule-based reader instead of failing.
+    ASK_AI_FALLBACK: bool = os.getenv("ASK_AI_FALLBACK", "true").strip().lower() in ("1", "true", "yes", "on")
     ASK_AI_OUTPUT_MODE: str = os.getenv("ASK_AI_OUTPUT_MODE", "prompt").strip().lower()
     # Seconds an identical question (same conversation context) reuses the parsed intent. 0 disables.
     INTENT_CACHE_TTL_SECONDS: int = int(os.getenv("INTENT_CACHE_TTL_SECONDS", "600"))
@@ -102,6 +130,11 @@ class Settings:
     SECRET_KEY: str = os.getenv("SECRET_KEY", "")
 
     SAVECHAT_URI: str = os.getenv("SAVECHAT_URI", "")
+    # Conversation history (History tab) and saved responses. Empty = /home/data/askhighmark/history on Azure
+    # App Service (persistent), ./data/history elsewhere.
+    HISTORY_DIR: str = os.getenv("HISTORY_DIR", "").strip()
+    HISTORY_MAX_CONVERSATIONS: int = int(os.getenv("HISTORY_MAX_CONVERSATIONS", "50"))
+    HISTORY_MAX_BYTES: int = int(os.getenv("HISTORY_MAX_BYTES", str(4 * 1024 * 1024)))
     SAVECHAT_TIMEOUT_SECONDS: int = int(os.getenv("SAVECHAT_TIMEOUT_SECONDS", "30"))
 
 

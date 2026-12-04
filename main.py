@@ -28,13 +28,15 @@ import location_service
 import context_service
 import layout_service
 import selection_service
+import history_service
+import perf
 from db import check_connection
 from config import settings, validate_secret_key_settings, validate_savechat_settings
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Ask Property Data Intelligence API", version="1.26.0")
+app = FastAPI(title="Ask Property Data Intelligence API", version="1.27.0")
 
 
 @app.exception_handler(StarletteHTTPException)
@@ -105,6 +107,18 @@ class SaveChatRequest(BaseModel):
     metadata: Optional[dict] = None
 
 
+class HistoryRequest(BaseModel):
+    user_id: str
+    id: str
+    title: Optional[str] = None
+    question_count: int = 0
+    saved_count: int = 0
+    questions: Optional[list[str]] = None
+    entries: list[Any] = []
+    active_id: Optional[str] = None
+    context: Optional[dict] = None
+
+
 def verify_secret_key(x_secret_key: Optional[str] = Header(default=None)):
     try:
         validate_secret_key_settings()
@@ -152,25 +166,32 @@ def _financial_payload(
 
 @app.on_event("startup")
 def warm_cache():
+    t0 = time.perf_counter()
     try:
         df = property_service.get_all_properties(force_refresh=True)
         logger.info("Startup cache warm: %d properties loaded.", len(df))
     except Exception as e:
         logger.error("Cache warm-up failed at startup: %s", e)
+    perf.startup_ms["properties"] = round((time.perf_counter() - t0) * 1000)
 
+    t0 = time.perf_counter()
     try:
         financial_service.warm()
         logger.info("Startup cache warm: GL account lookup loaded.")
     except Exception as e:
         logger.error("GL account warm-up failed at startup: %s", e)
+    perf.startup_ms["gl_accounts"] = round((time.perf_counter() - t0) * 1000)
 
     # The unit-months query is the heaviest load in the app; before this it was only loaded by whichever
     # user question (or /admin/unit-diagnostics call) arrived first.
+    t0 = time.perf_counter()
     try:
         unit_service.warm()
         logger.info("Startup cache warm: unit months and product units loaded.")
     except Exception as e:
         logger.error("Unit warm-up failed at startup: %s", e)
+    perf.startup_ms["unit_months"] = round((time.perf_counter() - t0) * 1000)
+    logger.info("Startup warm-up times (ms): %s", perf.startup_ms)
 
 
 @app.get("/health")
@@ -183,6 +204,11 @@ def health():
         "cache_loaded": property_service._cache.is_loaded,
         "cache_age_seconds": round(property_service._cache.age_seconds, 1),
         "savechat_configured": bool(settings.SAVECHAT_URI),
+        **history_service.status(),
+        "ai": ai_service.ai_status(),
+        "performance": perf.snapshot(),
+        "residential_only": settings.RESIDENTIAL_ONLY,
+        "default_financial_period_months": settings.FIN_DEFAULT_PERIOD_MONTHS,
     }
 
 
@@ -201,6 +227,81 @@ def financial_diagnostics():
 @app.get("/admin/unit-diagnostics", dependencies=[Depends(verify_secret_key)])
 def unit_diagnostics():
     return unit_service.diagnostics()
+
+
+@app.get("/admin/ai-check", dependencies=[Depends(verify_secret_key)])
+def ai_check():
+    """Makes one tiny call to the AI model and reports the provider's answer or error."""
+    try:
+        return ai_service.check_model()
+    except RuntimeError as e:
+        return {"ok": False, "code": "service_not_configured", "message": str(e)}
+
+
+@app.get("/admin/asset-types", dependencies=[Depends(verify_secret_key)])
+def asset_types():
+    """Every AssetType in the property table and whether it is kept as a residential comp."""
+    return property_service.asset_type_stats()
+
+
+@app.get("/admin/financial-period", dependencies=[Depends(verify_secret_key)])
+def financial_period():
+    """The period the expense report uses when none is asked for (T12 over completed months)."""
+    period = financial_service._resolve_period([], None, None, "actual")
+    return {
+        "default_months": settings.FIN_DEFAULT_PERIOD_MONTHS,
+        "last_closed_month": financial_service.last_closed_month([], "actual"),
+        "period": {"year_month_from": period[0], "year_month_to": period[1]} if period else None,
+    }
+
+
+def _history_fail(e: "history_service.HistoryError"):
+    status = 404 if e.code == "not_found" else 413 if e.code == "too_large" else 400
+    return errors.fail(status, e.code, e.message)
+
+
+@app.get("/history", dependencies=[Depends(verify_secret_key)])
+def history_list(user_id: str = Query(..., min_length=1, max_length=320)):
+    try:
+        return {"items": history_service.list_conversations(user_id)}
+    except history_service.HistoryError as e:
+        raise _history_fail(e)
+    except OSError:
+        logger.exception("History list failed")
+        raise errors.fail(503, "history_unavailable")
+
+
+@app.get("/history/{conversation_id}", dependencies=[Depends(verify_secret_key)])
+def history_get(conversation_id: str, user_id: str = Query(..., min_length=1, max_length=320)):
+    try:
+        return history_service.get_conversation(user_id, conversation_id)
+    except history_service.HistoryError as e:
+        raise _history_fail(e)
+    except (OSError, ValueError):
+        logger.exception("History read failed")
+        raise errors.fail(503, "history_unavailable")
+
+
+@app.post("/history", dependencies=[Depends(verify_secret_key)])
+def history_put(req: HistoryRequest):
+    try:
+        return history_service.save_conversation(req.user_id, _scrub_nan(jsonable_encoder(req.model_dump(exclude={"user_id"}))))
+    except history_service.HistoryError as e:
+        raise _history_fail(e)
+    except OSError:
+        logger.exception("History write failed")
+        raise errors.fail(503, "history_unavailable")
+
+
+@app.delete("/history/{conversation_id}", dependencies=[Depends(verify_secret_key)])
+def history_delete(conversation_id: str, user_id: str = Query(..., min_length=1, max_length=320)):
+    try:
+        return {"deleted": history_service.delete_conversation(user_id, conversation_id)}
+    except history_service.HistoryError as e:
+        raise _history_fail(e)
+    except OSError:
+        logger.exception("History delete failed")
+        raise errors.fail(503, "history_unavailable")
 
 
 @app.get("/properties/search", dependencies=[Depends(verify_secret_key)])
@@ -313,7 +414,7 @@ def get_property(biz_key: str):
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["*"],
 )
 
@@ -399,14 +500,17 @@ def compare_properties(req: CompareRequest):
         raise HTTPException(status_code=400, detail="Provide at least two PropertyBizKeys to compare.")
     resolved_view = _resolve_view(req.view)
     try:
-        return comparison_service.build_comparison(
+        with perf.Track("expense-figures") as track:
+            track.info["properties"] = len(req.biz_keys)
+            track.step("database")
+            return comparison_service.build_comparison(
             req.biz_keys,
             fields=req.fields,
             view=resolved_view,
-            ym_from=req.year_month_from,
-            ym_to=req.year_month_to,
-            top_accounts=req.top_accounts,
-        )
+                ym_from=req.year_month_from,
+                ym_to=req.year_month_to,
+                top_accounts=req.top_accounts,
+            )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -624,9 +728,13 @@ def _build_plan(req: "AskAIRequest") -> dict:
     names_by_key = property_service.name_lookup() if ctx else {}
     hints = selection_service.mention_hints(req.query, ctx, names_by_key)
     summary = context_service.prompt_summary(ctx, lambda k: names_by_key.get(str(k)), hints)
+    catalog = query_service.catalog_prompt()
+    perf.step("ai_model")
     llm_started = time.perf_counter()
-    parsed = ai_service.resolve_intent(req.query, query_service.catalog_prompt(), summary)
+    parsed = ai_service.resolve_intent(req.query, catalog, summary)
     llm_ms = round((time.perf_counter() - llm_started) * 1000)
+    perf.step("plan")
+    perf.note(intent=parsed.get("intent"), rule_based=bool(parsed.get("fallback")))
     intent = parsed["intent"]
     decision = context_service.decide(parsed, ctx, req.query)
     operation = decision["operation"]
@@ -804,7 +912,8 @@ _AI_STATUS = {"ai_timeout": 504, "ai_unavailable": 503, "ai_bad_response": 502, 
 @app.post("/ask-ai", dependencies=[Depends(verify_secret_key)])
 def ask_ai(req: AskAIRequest):
     try:
-        return _ask_ai(req)
+        with perf.Track("ask-ai"):
+            return _ask_ai(req)
     except HTTPException:
         raise
     except ai_service.IntentServiceError as e:
@@ -917,10 +1026,13 @@ def _finalize(response: dict, req: "AskAIRequest", plan: dict, reference_keys: l
 
 def _ask_ai(req: AskAIRequest):
     started = time.perf_counter()
+    perf.step("context")
     plan = _build_plan(req)
     planned = time.perf_counter()
+    perf.step("search")
     response = _execute(req, plan)
     executed = time.perf_counter()
+    perf.step("present")
     response = _present(response, plan)
     done = time.perf_counter()
     timings = {
@@ -1417,7 +1529,9 @@ _SELECTION_ROLES = {"nearest": "nearby", "compare": "comparison", "list": "resul
 @app.post("/properties/selection", dependencies=[Depends(verify_secret_key)])
 def update_selection(req: SelectionRequest):
     """Rebuild map markers, table, comparison and financials for the current checkbox selection."""
-    response = _update_selection(req)
+    with perf.Track("selection") as track:
+        track.step("search")
+        response = _update_selection(req)
     ctx = context_service.clean(req.context)
     if ctx and isinstance(response, dict):
         chosen = (response.get("selection") or {}).get("selected_keys")
@@ -1614,12 +1728,10 @@ def _scrub_nan(value):
 
 @app.post("/save-chat", dependencies=[Depends(verify_secret_key)])
 def save_chat(req: SaveChatRequest):
-    try:
-        validate_savechat_settings()
-    except RuntimeError as e:
-        logger.error("%s", e)
-        raise errors.fail(503, "save_not_configured")
+    """Save a response: kept in the user's history store, and sent on to SAVECHAT_URI when one is configured.
 
+    Succeeds when at least one of the two worked; "stored" and "forwarded" say which.
+    """
     saved_at = datetime.now(timezone.utc).isoformat()
     try:
         payload = jsonable_encoder({
@@ -1630,31 +1742,41 @@ def save_chat(req: SaveChatRequest):
             "metadata": req.metadata,
             "saved_at": saved_at,
         })
-        body = json.dumps(_scrub_nan(payload), default=str, allow_nan=False)
+        clean = _scrub_nan(payload)
+        body = json.dumps(clean, default=str, allow_nan=False)
     except Exception:
         logger.exception("Saving chat failed: payload is not serialisable")
         raise errors.fail(400, "invalid_request", "The response could not be prepared for saving.")
 
-    last_error = None
-    for attempt in range(2):
-        try:
-            resp = requests.post(
-                settings.SAVECHAT_URI,
-                data=body.encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                timeout=settings.SAVECHAT_TIMEOUT_SECONDS,
-            )
-        except requests.Timeout as e:
-            last_error = f"Timeout: {e}"
-            break
-        except requests.RequestException as e:
-            last_error = f"{type(e).__name__}: {e}"
-            continue
-        if 200 <= resp.status_code < 300:
-            return {"saved": True, "saved_at": saved_at}
-        last_error = f"HTTP {resp.status_code}: {resp.text[:300]}"
-        if resp.status_code < 500:
-            break
+    stored = history_service.store_saved_response(req.user_id, clean)
 
-    logger.error("Saving chat failed: %s", last_error)
-    raise errors.fail(502, "save_failed")
+    forwarded = None
+    if settings.SAVECHAT_URI:
+        forwarded = False
+        last_error = None
+        for attempt in range(2):
+            try:
+                resp = requests.post(
+                    settings.SAVECHAT_URI,
+                    data=body.encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    timeout=settings.SAVECHAT_TIMEOUT_SECONDS,
+                )
+            except requests.Timeout as e:
+                last_error = f"Timeout: {e}"
+                break
+            except requests.RequestException as e:
+                last_error = f"{type(e).__name__}: {e}"
+                continue
+            if 200 <= resp.status_code < 300:
+                forwarded = True
+                break
+            last_error = f"HTTP {resp.status_code}: {resp.text[:300]}"
+            if resp.status_code < 500:
+                break
+        if not forwarded:
+            logger.error("Forwarding saved chat to SAVECHAT_URI failed: %s", last_error)
+
+    if not stored and not forwarded:
+        raise errors.fail(502, "save_failed")
+    return {"saved": True, "saved_at": saved_at, "stored": stored, "forwarded": forwarded}

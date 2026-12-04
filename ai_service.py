@@ -4,6 +4,7 @@ import json
 import logging
 import re
 import time
+from typing import Optional
 import requests
 from requests.adapters import HTTPAdapter
 import financial_service
@@ -36,6 +37,83 @@ def _extra_params() -> dict:
         logger.warning("ASK_AI_EXTRA_PARAMS is not valid JSON; ignoring it.")
         return {}
     return value if isinstance(value, dict) else {}
+
+# Last outcome of a call to the model, shown on /health so a failing AI setup can be diagnosed from a browser.
+_ai_state: dict = {"last_ok_at": None, "last_error": None, "last_call": None}
+
+
+def _describe_failure(error: Exception) -> dict:
+    """Status and provider message of a failed model call (never includes the API key)."""
+    info = {"type": type(error).__name__, "status": None, "message": str(error)[:300]}
+    response = getattr(error, "response", None)
+    if response is not None:
+        info["status"] = response.status_code
+        body = ""
+        try:
+            data = response.json()
+            err = data.get("error") if isinstance(data, dict) else None
+            if isinstance(err, dict):
+                body = str(err.get("message") or err.get("code") or "")
+            elif err:
+                body = str(err)
+            else:
+                body = json.dumps(data)[:300]
+        except ValueError:
+            body = (response.text or "")[:300]
+        info["message"] = body[:300] or info["message"]
+    key = settings.ASK_AI_API_KEY
+    if key and len(key) > 6:
+        info["message"] = info["message"].replace(key, "***")
+    return info
+
+
+def _record_failure(code: str, error: Exception) -> None:
+    info = _describe_failure(error)
+    info.update({"code": code, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    _ai_state["last_error"] = info
+    hint = {
+        401: "the API key is wrong or not valid for this endpoint",
+        403: "the key has no access to this model or endpoint",
+        404: "the endpoint URL or model / deployment name is wrong",
+        429: "rate limit or quota exceeded at the AI provider",
+    }.get(info["status"] or 0, "")
+    logger.error("Ask AI model call failed: %s status=%s %s | %s", info["type"], info["status"],
+                 f"({hint})" if hint else "", info["message"])
+
+
+def ai_status() -> dict:
+    return {
+        "configured": all([settings.ASK_AI_ENDPOINT, settings.ASK_AI_API_KEY, settings.ASK_AI_MODEL_NAME]),
+        "model": settings.ASK_AI_MODEL_NAME or None,
+        "timeout_seconds": settings.ASK_AI_TIMEOUT_SECONDS,
+        "extra_params": _extra_params() or None,
+        "last_ok_at": _ai_state["last_ok_at"],
+        "last_call": _ai_state["last_call"],
+        "last_error": _ai_state["last_error"],
+    }
+
+
+def check_model() -> dict:
+    """One tiny live call to the model, for /admin/ai-check."""
+    validate_ask_ai_settings()
+    started = time.perf_counter()
+    try:
+        response = _session.post(
+            settings.ASK_AI_ENDPOINT,
+            headers={"Content-Type": "application/json", "api-key": settings.ASK_AI_API_KEY,
+                     "Authorization": f"Bearer {settings.ASK_AI_API_KEY}"},
+            json={"model": settings.ASK_AI_MODEL_NAME, "temperature": 0, "max_tokens": 20,
+                  "messages": [{"role": "user", "content": 'Reply with exactly: {"ok": true}'}], **_extra_params()},
+            timeout=settings.ASK_AI_TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+        reply = response.json()["choices"][0]["message"].get("content") or ""
+        _ai_state["last_ok_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        return {"ok": True, "ms": round((time.perf_counter() - started) * 1000), "reply": reply[:200]}
+    except Exception as e:
+        _record_failure("ai_check", e)
+        return {"ok": False, "ms": round((time.perf_counter() - started) * 1000), **_describe_failure(e)}
+
 
 class IntentServiceError(Exception):
     """The language-understanding step failed. `code` is safe to show to the user."""
@@ -94,15 +172,29 @@ def _call_model(user_query: str, catalog: str = "", context: str = "", repair_of
     payload.update(_output_params())
     payload.update(_extra_params())
 
+    started = time.perf_counter()
     response = _session.post(
         settings.ASK_AI_ENDPOINT,
         headers=headers,
         json=payload,
-        timeout=settings.ASK_AI_TIMEOUT_SECONDS,
+        timeout=(10, settings.ASK_AI_TIMEOUT_SECONDS),
     )
     response.raise_for_status()
     data = response.json()
     message = data["choices"][0]["message"]
+    _ai_state["last_ok_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    usage = data.get("usage") or {}
+    details = usage.get("completion_tokens_details") or {}
+    _ai_state["last_call"] = {
+        "ms": round((time.perf_counter() - started) * 1000),
+        "model": data.get("model"),
+        "prompt_tokens": usage.get("prompt_tokens"),
+        "completion_tokens": usage.get("completion_tokens"),
+        # Time spent "thinking" before answering. Large numbers here mean a reasoning model: set
+        # ASK_AI_EXTRA_PARAMS={"reasoning_effort":"low"} (or "minimal") or switch to a non-reasoning model.
+        "reasoning_tokens": usage.get("reasoning_tokens", details.get("reasoning_tokens")),
+    }
+    logger.info("Ask AI model call: %s", _ai_state["last_call"])
     calls = message.get("tool_calls") or []
     if calls:
         arguments = (calls[0].get("function") or {}).get("arguments")
@@ -207,7 +299,11 @@ def _positive_float(value):
 
 
 def _is_transient(error: Exception) -> bool:
-    if isinstance(error, (requests.exceptions.Timeout, requests.exceptions.ConnectionError)):
+    # A model that did not answer in time is not retried: a second full wait is what pushed answers past the
+    # visual's 60 second limit. A failed connection (nothing was processed) is retried.
+    if isinstance(error, requests.exceptions.ReadTimeout):
+        return False
+    if isinstance(error, (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError)):
         return True
     if isinstance(error, requests.exceptions.HTTPError) and error.response is not None:
         return error.response.status_code in (408, 409, 425, 429, 500, 502, 503, 504)
@@ -227,26 +323,126 @@ def _call_model_with_retry(user_query: str, catalog: str, context: str = "", att
 
 
 def resolve_intent(user_query: str, catalog: str = "", context: str = "") -> dict:
-    """Parsed intent for a question. Identical (question, context, catalog) triples are served from memory."""
-    if settings.INTENT_CACHE_TTL_SECONDS <= 0:
-        return _resolve_intent_uncached(user_query, catalog, context)
-    digest = hashlib.sha1((catalog or "").encode("utf-8")).hexdigest()
-    key = (" ".join((user_query or "").lower().split()), (context or "").strip(), digest)
-    # Callers mutate the returned dict, so every caller gets its own copy.
-    return copy.deepcopy(_intent_cache.get(key, lambda: _resolve_intent_uncached(user_query, catalog, context)))
+    """Parsed intent for a question. Identical (question, context, catalog) triples are served from memory.
+
+    When the model cannot be reached, common comp questions ("compare X with its nearest properties",
+    "properties within 3 miles of X", "properties in Texas", "compare A and B") are still understood by a small
+    rule-based reader. Its results are not cached, so the model takes over again as soon as it is back.
+    """
+    try:
+        if settings.INTENT_CACHE_TTL_SECONDS <= 0:
+            return _resolve_intent_uncached(user_query, catalog, context)
+        digest = hashlib.sha1((catalog or "").encode("utf-8")).hexdigest()
+        key = (" ".join((user_query or "").lower().split()), (context or "").strip(), digest)
+        # Callers mutate the returned dict, so every caller gets its own copy.
+        return copy.deepcopy(_intent_cache.get(key, lambda: _resolve_intent_uncached(user_query, catalog, context)))
+    except IntentServiceError as e:
+        if e.code not in ("ai_unavailable", "ai_timeout", "ai_bad_response") or not settings.ASK_AI_FALLBACK:
+            raise
+        fallback = fallback_intent(user_query)
+        if fallback is None:
+            raise
+        logger.warning("Ask AI unavailable (%s); answered with the rule-based reader: intent=%s names=%s location=%s",
+                       e.code, fallback["intent"], fallback["property_names"], fallback["location"])
+        return fallback
+
+
+# ---------- Rule-based reader for common comp questions (used only when the model is unavailable) ----------
+
+_NOUNS = r"(?:properties|property|comps?|comparables?|communities|community|apartments?|assets?|buildings?|sites?)"
+_NEAREST = r"(?:nearest|closest|nearby|surrounding|neighbou?ring|near\s?by)"
+_MILES = r"(?P<mi>\d+(?:\.\d+)?)\s*(?:mi\b|mi\.|miles?|mile)"
+_LEAD = r"^\s*(?:please\s+)?(?:(?:can|could)\s+you\s+)?(?:show|find|list|get|give|pull|search(?:\s+for)?)?\s*(?:me\s+)?(?:all\s+)?(?:the\s+)?"
+_END = r"\s*[.?!]*\s*$"
+
+_RULES = [
+    # compare 7575 Town Center with its nearest properties [within 3 miles]
+    ("nearest", re.compile(
+        rf"^\s*(?:please\s+)?(?:compare|benchmark|comp)\s+(?P<t>.+?)\s+(?:with|to|against|vs\.?|versus|and)\s+"
+        rf"(?:its|the|their|his|her)?\s*(?:(?P<n>\d+)\s+)?{_NEAREST}(?:\s+{_NOUNS})?"
+        rf"(?:\s+within\s+{_MILES})?{_END}", re.I)),
+    # properties within 3 miles of 123 Main St
+    ("nearest", re.compile(rf"{_LEAD}(?:(?P<n>\d+)\s+)?(?:{_NOUNS}\s+)?within\s+{_MILES}\s+(?:of|from|around)\s+(?P<t>.+?){_END}", re.I)),
+    # 5 nearest properties to Lotus Apartments / closest comps near X
+    ("nearest", re.compile(rf"{_LEAD}(?:(?P<n>\d+)\s+)?{_NEAREST}\s+(?:{_NOUNS}\s+)?(?:to|near|around|of|for|from)\s+(?P<t>.+?){_END}", re.I)),
+    # properties near / around X
+    ("nearest", re.compile(rf"{_LEAD}(?:(?P<n>\d+)\s+)?{_NOUNS}\s+(?:near|around|close\s+to|next\s+to)\s+(?P<t>.+?){_END}", re.I)),
+    # properties in Texas / comps in the Austin market
+    ("search", re.compile(rf"{_LEAD}{_NOUNS}\s+in\s+(?:the\s+)?(?P<loc>.+?){_END}", re.I)),
+    # what (do) we have in Austin / what's in Dallas / what properties do we own in TX
+    ("search", re.compile(
+        rf"^\s*(?:what|which|show\s+me\s+what)\s*(?:'s|\s+is)?\s*(?:{_NOUNS}\s+)?(?:do\s+|does\s+)?(?:we|you|i|highmark)?\s*"
+        rf"(?:have|own|got|hold|manage)?\s*(?:in|at|across)\s+(?:the\s+)?(?P<loc>.+?){_END}", re.I)),
+    # list / show everything in Austin
+    ("search", re.compile(rf"{_LEAD}(?:everything|anything|all)\s+in\s+(?:the\s+)?(?P<loc>.+?){_END}", re.I)),
+    # compare A and B [and C]
+    ("compare", re.compile(r"^\s*(?:please\s+)?compare\s+(?P<list>.+?)" + _END, re.I)),
+]
+
+
+def _clean_target(text: str) -> str:
+    value = re.sub(r"^\s*(?:the|a)\s+", "", text.strip(), flags=re.I)
+    return value.strip(" '\"`.,;:")
+
+
+def _is_known_property(text: str) -> bool:
+    try:
+        import property_service  # imported here: property_service is heavier and not needed by the model path
+        return bool(property_service.search_by_name(text, limit=1, active_only=True))
+    except Exception:
+        return False
+
+
+def fallback_intent(user_query: str) -> Optional[dict]:
+    query = " ".join((user_query or "").split())
+    if not query or len(query) > 300:
+        return None
+    for intent, rule in _RULES:
+        m = rule.match(query)
+        if not m:
+            continue
+        groups = m.groupdict()
+        result = _empty_result()
+        result["fallback"] = True
+        if intent == "search":
+            place = _clean_target(groups["loc"])
+            if not place:
+                continue
+            result.update({"intent": "search", "location": {"text": place[:200], "type": None}})
+            return result
+        if intent == "compare":
+            parts = [_clean_target(p) for p in re.split(r"\s*(?:,|\bvs\.?\b|\bversus\b|\bwith\b|\bto\b|\band\b|&)\s*", groups["list"], flags=re.I)]
+            names = [p for p in parts if p]
+            if len(names) < 2:
+                continue
+            result.update({"intent": "compare", "property_names": names[:10]})
+            return result
+        target = _clean_target(groups.get("t") or "")
+        if not target:
+            continue
+        result["intent"] = "nearest"
+        result["nearby_count"] = _positive_int(groups.get("n"))
+        result["max_distance_miles"] = _positive_float(groups.get("mi"))
+        if _is_known_property(target):
+            result["property_names"] = [target]
+        else:
+            # Not a property name: treat it as an address or place to measure from.
+            result["location"] = {"text": target[:200], "type": None}
+        return result
+    return None
 
 
 def _resolve_intent_uncached(user_query: str, catalog: str = "", context: str = "") -> dict:
     try:
         raw = _call_model_with_retry(user_query, catalog, context)
     except requests.exceptions.Timeout as e:
-        logger.error("Ask AI model timed out: %s", type(e).__name__)
+        _record_failure("ai_timeout", e)
         raise IntentServiceError("ai_timeout")
     except RuntimeError as e:
         logger.error("Ask AI is not configured: %s", e)
         raise IntentServiceError("service_not_configured")
     except Exception as e:
-        logger.error("Ask AI model call failed: %s: %s", type(e).__name__, e)
+        _record_failure("ai_unavailable", e)
         raise IntentServiceError("ai_unavailable")
 
     parsed = _extract_json(raw)
