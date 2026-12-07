@@ -38,9 +38,60 @@ def _load_properties_from_db() -> pd.DataFrame:
     df["PropertyBizKey"] = df["PropertyBizKey"].astype(str).str.strip()
     df["PropertyName"] = df["PropertyName"].astype(str).str.strip()
 
+    df = _residential_only(df)
     logger.info("Loaded %d properties (%d with valid coordinates)",
                 len(df), df[["Latitude", "Longitude"]].dropna().shape[0])
     return df
+
+
+# AssetType value -> {"count": n, "included": bool}, from the last load. Served by /admin/asset-types.
+_asset_type_stats: dict = {}
+
+
+def is_residential_asset_type(value) -> bool:
+    """True when an AssetType counts as residential (blank / unknown types are kept)."""
+    text = str(value or "").strip().lower()
+    if not text or text in ("nan", "none", "null"):
+        return True
+    if settings.RESIDENTIAL_ASSET_TYPES:
+        return text in settings.RESIDENTIAL_ASSET_TYPES
+    for word in settings.NON_RESIDENTIAL_ASSET_KEYWORDS:
+        if re.search(rf"\b{re.escape(word)}\b", text):
+            return False
+    return True
+
+
+def _residential_only(df: pd.DataFrame) -> pd.DataFrame:
+    global _asset_type_stats
+    def as_text(v) -> str:
+        if v is None or (isinstance(v, float) and v != v):
+            return ""
+        text = str(v).strip()
+        return "" if text.lower() in ("nan", "none", "null", "<na>") else text
+
+    types = df["AssetType"].map(as_text) if "AssetType" in df.columns else pd.Series([""] * len(df), index=df.index)
+    keep = types.map(is_residential_asset_type) if settings.RESIDENTIAL_ONLY else pd.Series([True] * len(df), index=df.index)
+    stats = {}
+    for value, kept in zip(types.tolist(), keep.tolist()):
+        label = value or "(blank)"
+        entry = stats.setdefault(label, {"count": 0, "included": bool(kept)})
+        entry["count"] += 1
+    _asset_type_stats = stats
+    dropped = int((~keep).sum())
+    if dropped:
+        logger.info("Residential only: dropped %d non-residential properties (%s)", dropped,
+                    ", ".join(sorted(k for k, v in stats.items() if not v["included"])))
+    return df[keep.values].reset_index(drop=True)
+
+
+def asset_type_stats() -> dict:
+    _cache.get()
+    return {
+        "residential_only": settings.RESIDENTIAL_ONLY,
+        "allow_list": settings.RESIDENTIAL_ASSET_TYPES,
+        "non_residential_keywords": settings.NON_RESIDENTIAL_ASSET_KEYWORDS,
+        "asset_types": dict(sorted(_asset_type_stats.items(), key=lambda kv: -kv[1]["count"])),
+    }
 
 
 _cache = TTLCache(ttl_seconds=settings.CACHE_TTL_SECONDS, loader=_load_properties_from_db, name="properties")
