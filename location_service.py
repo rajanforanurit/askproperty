@@ -36,7 +36,14 @@ STREET_WORDS = {
     "place": "pl", "pl": "pl", "circle": "cir", "cir": "cir", "way": "way", "trail": "trl", "trl": "trl",
     "north": "n", "south": "s", "east": "e", "west": "w", "n": "n", "s": "s", "e": "e", "w": "w",
     "suite": "ste", "ste": "ste", "apartment": "apt", "apt": "apt",
+    "center": "ctr", "centre": "ctr", "ctr": "ctr", "square": "sq", "sq": "sq",
+    "terrace": "ter", "ter": "ter", "plaza": "plz", "plz": "plz",
 }
+# Street-type words. Ignored when comparing street NAMES, so "7575 Town Center" matches "7575 Town Center Pkwy".
+_STREET_TYPES = {"st", "ave", "rd", "dr", "blvd", "ln", "ct", "pkwy", "hwy", "pl", "cir", "way", "trl", "ste", "apt",
+                 "ter", "plz", "sq", "n", "s", "e", "w"}
+# A typed street address that matches more properties than this is too vague to be "the" reference property.
+_MAX_ADDRESS_REFERENCES = 3
 
 ZIP_RE = re.compile(r"\b(\d{5})(?:-\d{4})?\b")
 PROXIMITY_RE = re.compile(r"\b(near|nearby|around|close to|closest to|nearest to|next to|surrounding|in the vicinity of)\b", re.IGNORECASE)
@@ -175,6 +182,40 @@ def single_is_county(value: str) -> bool:
     return str(value or "").strip().lower().endswith(" county")
 
 
+def _street_name_tokens(normalized: str) -> list:
+    return [t for t in normalized.split() if t not in _STREET_TYPES]
+
+
+def _fuzzy_street_mask(addr: pd.Series, street: str) -> pd.Series:
+    """Same house number and a near-identical street name ("Towne Centre" / "Town Center", a typo).
+
+    Only used when the exact match finds nothing, and only for addresses that start with a house number,
+    so it never turns a vague text into a match.
+    """
+    none = pd.Series(False, index=addr.index)
+    words = street.split()
+    if len(words) < 2 or not words[0][:1].isdigit():
+        return none
+    number, wanted = words[0], _street_name_tokens(" ".join(words[1:]))
+    if not wanted:
+        return none
+    same_number = addr.str.match(rf"^{re.escape(number)}\s", na=False)
+    if not same_number.any():
+        return none
+    target = " ".join(wanted)
+
+    def close(value: str) -> bool:
+        name = _street_name_tokens(value.split(" ", 1)[1] if " " in value else "")
+        if not name:
+            return False
+        candidate = " ".join(name[:len(wanted)])
+        return difflib.SequenceMatcher(None, target, candidate).ratio() >= 0.82
+
+    out = none.copy()
+    out[same_number] = addr[same_number].map(close)
+    return out
+
+
 def _zip5(series: pd.Series) -> pd.Series:
     return series.astype(str).str.extract(r"(\d{3,5})", expand=False).fillna("").str.zfill(5)
 
@@ -196,7 +237,11 @@ def match_properties(df: pd.DataFrame, loc: dict) -> tuple:
     if kind == "address":
         street = _norm_street(loc["street"])
         addr = df["PropertyAddress"].map(_norm_street) if "PropertyAddress" in df else pd.Series("", index=df.index)
-        mask = addr.str.contains(re.escape(street), na=False) if street else pd.Series(False, index=df.index)
+        # Whole words only: "7575 town ctr" must not match "17575 town ctr".
+        pattern = rf"(?:^|\s){re.escape(street)}(?:\s|$)"
+        mask = addr.str.contains(pattern, na=False, regex=True) if street else pd.Series(False, index=df.index)
+        if street and not mask.any():
+            mask = _fuzzy_street_mask(addr, street)
         if loc.get("zip"):
             narrowed = mask & (zip_col == loc["zip"])
             mask = narrowed if narrowed.any() else mask
@@ -435,6 +480,25 @@ def _centroid(df: pd.DataFrame) -> Optional[tuple]:
     return float(valid["Latitude"].median()), float(valid["Longitude"].median())
 
 
+def _address_origin(matched: pd.DataFrame) -> Optional[dict]:
+    """Coordinates of the properties found at a typed street address: their own coordinates when they have
+    them, otherwise their full stored address (street, city, state, ZIP) geocoded. None when neither works."""
+    if matched is None or matched.empty:
+        return None
+    label = str(matched.iloc[0].get("PropertyName") or "Matching property") if len(matched) == 1 else "Matching properties"
+    centre = _centroid(matched)
+    if centre:
+        return {"lat": centre[0], "lng": centre[1], "source": "database", "label": label}
+    if not geocoder_configured():
+        return None
+    filled, _ = fill_missing_coordinates(_records(matched.head(_MAX_ADDRESS_REFERENCES)))
+    for record in filled:
+        if record.get("coordinates_source") == "geocoded":
+            return {"lat": float(record["Latitude"]), "lng": float(record["Longitude"]),
+                    "source": "geocoder", "label": label}
+    return None
+
+
 def _within(df: pd.DataFrame, origin: tuple, radius: Optional[float]) -> pd.DataFrame:
     valid = _valid_coords(df)
     if valid.empty:
@@ -540,7 +604,17 @@ def search(location_text: str, hint: Optional[str] = None, radius: Optional[floa
     origin = None
     level = None
     geo_failed = None
-    if radius or proximity or matched.empty:
+    # A property of ours at the typed street address is the most reliable origin there is. It is used as is,
+    # without asking a geocoder: an address typed without a city ("7575 Town Center") is ambiguous to a geocoder,
+    # which may place it in another state and then find nothing nearby. Skipping the lookup also saves time.
+    address_origin = _address_origin(matched) if how == "address" and (radius or proximity) else None
+    if address_origin:
+        origin = (address_origin["lat"], address_origin["lng"])
+        level = "address"
+        info["origin"] = {**address_origin, "level": "address"}
+        if len(matched) <= _MAX_ADDRESS_REFERENCES:
+            info["matched_keys"] = [str(k) for k in matched["PropertyBizKey"].tolist()]
+    elif radius or proximity or matched.empty:
         found, level, geo_failed = resolve_origin(loc)
         if found:
             origin = (found["lat"], found["lng"])
@@ -569,8 +643,12 @@ def search(location_text: str, hint: Optional[str] = None, radius: Optional[floa
         steps = [radius] if radius else (settings.LOCATION_PROXIMITY_RADII_MILES or [25])
         near = pool.iloc[0:0]
         used = steps[-1]
+        # The property at the typed address is the reference, not one of its neighbours: it must not stop the
+        # search from widening (it is 0 miles away), and the caller pins it separately.
+        ref_keys = set(info.get("matched_keys") or [])
+        candidates = pool[~pool["PropertyBizKey"].astype(str).isin(ref_keys)] if ref_keys else pool
         for step in steps:
-            near = _within(pool, origin, step)
+            near = _within(candidates, origin, step)
             used = step
             if not near.empty:
                 break
@@ -583,7 +661,22 @@ def search(location_text: str, hint: Optional[str] = None, radius: Optional[floa
             note = f" We couldn't pinpoint the exact address, so distances are measured from {where}."
         else:
             note = ""
+        if near.empty and ref_keys:
+            return finish("nearby", f"No other properties were found within {used:g} miles of {loc['raw']}.",
+                          _records(matched))
         if near.empty:
+            incomplete = loc["type"] == "address" and not (loc.get("city") or loc.get("state") or loc.get("zip"))
+            if incomplete and matched.empty and (info["origin"] or {}).get("source") == "geocoder":
+                # Nothing of ours at that address, and the map lookup had no city/state to go on, so the place it
+                # chose is a guess. Say so instead of reporting an empty radius around the wrong place.
+                placed = (info["origin"] or {}).get("label") or "another area"
+                return finish(
+                    "unresolved",
+                    f'"{loc["raw"]}" does not match any of your property addresses, and without a city, state or ZIP '
+                    f"the address lookup placed it at {placed}, more than {used:g} miles from any of your properties. "
+                    f'Add the city and state (for example "{loc["raw"]}, City, ST") or the ZIP code and try again.',
+                    [],
+                )
             return finish("empty", f"No eligible properties were found within {used:g} miles of {loc['raw']}.{note}", [])
         if radius:
             message = f"{len(near)} properties within {used:g} miles of {loc['raw']}.{note}"

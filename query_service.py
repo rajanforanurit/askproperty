@@ -64,6 +64,9 @@ TABLE_COLUMNS = [
     ("distance_miles", "Distance (mi)", "distance"),
 ]
 
+# Sent with every property row but not shown as a table column: the visual's Filter / Slicer filters on them.
+HIDDEN_VALUE_FIELDS = ["ProfitCenterCategoryCurrent"]
+
 
 def _canon(value) -> str:
     return re.sub(r"[^a-z0-9]", "", str(value).lower())
@@ -424,7 +427,8 @@ def build_table(subject: Optional[dict], others: list, fields: Optional[list] = 
         rows.append({
             "key": str(clean.get("PropertyBizKey")),
             "is_subject": bool(subject) and index == 0,
-            "values": {c["key"]: clean.get(c["key"]) for c in columns},
+            "values": {**{c["key"]: clean.get(c["key"]) for c in columns},
+                       **{k: clean.get(k) for k in HIDDEN_VALUE_FIELDS if k in clean}},
         })
     return {"columns": columns, "rows": rows}
 

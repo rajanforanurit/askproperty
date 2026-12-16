@@ -662,7 +662,8 @@ def _financial_bundle(keys: list, view: Optional[str], req: "AskAIRequest") -> t
     return payload, notes
 
 
-SLIM_FIELDS = [key for key, _label, _kind in query_service.TABLE_COLUMNS] + ["Latitude", "Longitude"]
+SLIM_FIELDS = ([key for key, _label, _kind in query_service.TABLE_COLUMNS] + ["Latitude", "Longitude"]
+               + query_service.HIDDEN_VALUE_FIELDS)
 
 
 def _slim_record(record: dict, metric_keys: list) -> dict:
