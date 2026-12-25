@@ -45,7 +45,7 @@ jobs:
       - name: Verify dependencies
         run: |
           antenv/bin/python -m pip check
-          antenv/bin/python -c "import fastapi, uvicorn, sqlalchemy, pymssql, pandas, numpy; print('All dependencies imported successfully')"
+          antenv/bin/python -c "import fastapi, uvicorn, sqlalchemy, pymssql, pandas, numpy, pymongo; print('All dependencies imported successfully')"
 
       - name: Upload artifact for deployment
         uses: actions/upload-artifact@v4

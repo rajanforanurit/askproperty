@@ -129,7 +129,22 @@ class Settings:
 
     SECRET_KEY: str = os.getenv("SECRET_KEY", "")
 
-    SAVECHAT_URI: str = os.getenv("SAVECHAT_URI", "")
+    # MongoDB: where every question and answer (collection "interactions") and every saved response
+    # (collection "saved_responses") and conversation (collection "conversations") is stored. MONGODB_DB is only needed when the connection string names none.
+    # A MongoDB connection string that was put in SAVECHAT_URI is used too: that setting is for a web address.
+    _SAVECHAT: str = os.getenv("SAVECHAT_URI", "").strip()
+    _SAVECHAT_IS_MONGO: bool = _SAVECHAT.lower().startswith(("mongodb://", "mongodb+srv://"))
+    MONGODB_URI: str = os.getenv("MONGODB_URI", "").strip() or (_SAVECHAT if _SAVECHAT_IS_MONGO else "")
+    MONGODB_DB: str = os.getenv("MONGODB_DB", "").strip()
+    # Records waiting for MongoDB to come back. Empty = /home/data/askhighmark/mongo-spool on Azure App Service.
+    MONGO_SPOOL_DIR: str = os.getenv("MONGO_SPOOL_DIR", "").strip()
+    # Responses up to this size are stored as readable documents, larger ones gzip-compressed (still complete).
+    INTERACTION_INLINE_MAX_KB: int = int(os.getenv("INTERACTION_INLINE_MAX_KB", "1500"))
+    # Delete interactions after this many days. 0 = keep them.
+    INTERACTION_RETENTION_DAYS: int = int(os.getenv("INTERACTION_RETENTION_DAYS", "0"))
+
+    # Optional web address (http/https) that also receives a copy of every saved response.
+    SAVECHAT_URI: str = "" if _SAVECHAT_IS_MONGO else _SAVECHAT
     # "Mail this data": Logic App that sends the email (its HTTP trigger URL, kept secret), the company email
     # domains allowed to receive data (comma separated, e.g. "highmark.com,anuritinnovation.com"), the largest
     # attachment, and how many files one person may mail per hour.
@@ -141,8 +156,9 @@ class Settings:
     MAIL_RATE_LIMIT_PER_HOUR: int = int(os.getenv("MAIL_RATE_LIMIT_PER_HOUR", "10"))
     MAIL_TIMEOUT_SECONDS: int = int(os.getenv("MAIL_TIMEOUT_SECONDS", "45"))
 
-    # Conversation history (History tab) and saved responses. Empty = /home/data/askhighmark/history on Azure
-    # App Service (persistent), ./data/history elsewhere.
+    # Conversation history is stored in MongoDB. This folder is where earlier versions kept it (imported from here),
+    # and where it is kept only while MONGODB_URI is not set. Empty = /home/data/askhighmark/history on Azure App
+    # Service, ./data/history elsewhere. HISTORY_MAX_CONVERSATIONS: how many the History tab lists per user.
     HISTORY_DIR: str = os.getenv("HISTORY_DIR", "").strip()
     HISTORY_MAX_CONVERSATIONS: int = int(os.getenv("HISTORY_MAX_CONVERSATIONS", "50"))
     HISTORY_MAX_BYTES: int = int(os.getenv("HISTORY_MAX_BYTES", str(4 * 1024 * 1024)))

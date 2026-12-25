@@ -3,17 +3,17 @@ import secrets
 import time
 import json
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 import numpy as np
 import requests
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 import pandas as pd
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import property_service
 import geo_service
 import comparison_service
@@ -30,6 +30,8 @@ import layout_service
 import selection_service
 import history_service
 import mail_service
+import interaction_log
+import mongo_store
 import perf
 from db import check_connection
 from config import settings, validate_secret_key_settings, validate_savechat_settings
@@ -37,23 +39,26 @@ from config import settings, validate_secret_key_settings, validate_savechat_set
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Ask Property Data Intelligence API", version="1.27.0")
+app = FastAPI(title="Ask Property Data Intelligence API", version="1.28.0")
+interaction_log.APP_VERSION = app.version
 
 
 @app.exception_handler(StarletteHTTPException)
 async def _http_error(_request, exc):
+    interaction_log.capture_error(exc)
     detail = errors.normalise_detail(exc.status_code, exc.detail)
     return JSONResponse(status_code=exc.status_code, content={"detail": detail}, headers=getattr(exc, "headers", None))
 
 
 @app.exception_handler(RequestValidationError)
-async def _validation_error(_request, _exc):
+async def _validation_error(_request, exc):
+    interaction_log.capture_error(exc)
     return JSONResponse(status_code=422, content={"detail": errors.normalise_detail(400, None)})
 
 
 @app.exception_handler(Exception)
-async def _unexpected_error(_request, exc):
-    rid = errors.new_request_id()
+async def _unexpected_error(request, exc):
+    rid = (request.scope.get("state") or {}).get("interaction_reference") or errors.new_request_id()
     logger.error("Unhandled error [%s]", rid, exc_info=exc)
     status, code = errors.classify_exception(exc)
     return JSONResponse(status_code=status, content={"detail": {"code": code, "message": errors.DEFAULT_MESSAGES[code], "request_id": rid}})
@@ -106,6 +111,23 @@ class SaveChatRequest(BaseModel):
     user_id: Optional[str] = None
     session_id: Optional[str] = None
     metadata: Optional[dict] = None
+
+
+class ClientInteraction(BaseModel):
+    """A question answered by the visual itself, or that failed before the backend could answer it."""
+    request_id: str = Field(pattern=r"^[A-Za-z0-9_-]{8,64}$")
+    kind: str = Field(max_length=20)
+    query: str = Field(max_length=4000)
+    status: Literal["success", "failed"]
+    answered_by: Optional[str] = Field(default=None, max_length=40)
+    message: Optional[str] = Field(default=None, max_length=4000)
+    response: Optional[dict] = None
+    error: Optional[dict] = None
+    processing_ms: Optional[float] = Field(default=None, ge=0, le=86_400_000)
+    # How long ago the question ended, when the report had to wait for the connection to come back.
+    age_ms: float = Field(default=0, ge=0, le=86_400_000)
+    # The earlier request whose answer the visual showed again from its cache.
+    cached_request_id: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_-]{8,64}$")
 
 
 class MailExportRequest(BaseModel):
@@ -178,6 +200,19 @@ def _financial_payload(
 
 
 @app.on_event("startup")
+def start_interaction_log():
+    if mongo_store.configured():
+        interaction_log.start()
+    else:
+        logger.error("MONGODB_URI is not set: questions are not logged, and history and saved responses are kept in files.")
+
+
+@app.on_event("shutdown")
+def stop_interaction_log():
+    interaction_log.stop()
+
+
+@app.on_event("startup")
 def warm_cache():
     t0 = time.perf_counter()
     try:
@@ -217,6 +252,7 @@ def health():
         "cache_loaded": property_service._cache.is_loaded,
         "cache_age_seconds": round(property_service._cache.age_seconds, 1),
         "savechat_configured": bool(settings.SAVECHAT_URI),
+        "mongodb": interaction_log.status(),
         **history_service.status(),
         "ai": ai_service.ai_status(),
         "mail_configured": mail_service.configured() and bool(settings.MAIL_ALLOWED_DOMAINS),
@@ -250,6 +286,20 @@ def ai_check():
         return ai_service.check_model()
     except RuntimeError as e:
         return {"ok": False, "code": "service_not_configured", "message": str(e)}
+
+
+@app.get("/admin/mongo-check", dependencies=[Depends(verify_secret_key)])
+def mongo_check():
+    """Connects to MongoDB, writes a test record, reads it back and deletes it. Reports the step that fails and why."""
+    return mongo_store.check()
+
+
+@app.post("/interactions", status_code=202, dependencies=[Depends(verify_secret_key)])
+def client_interaction(req: ClientInteraction, request: Request):
+    """The visual reports questions this backend did not see or could not finish (see interaction_log.log_client)."""
+    if len(json.dumps([req.response, req.error], default=str)) > 256 * 1024:
+        raise errors.fail(413, "too_large", "The interaction is too large to log.")
+    return {"accepted": interaction_log.log_client(req.model_dump(), interaction_log.identity(request.headers.raw))}
 
 
 @app.get("/admin/asset-types", dependencies=[Depends(verify_secret_key)])
@@ -449,6 +499,8 @@ app.add_middleware(
     allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["*"],
 )
+# Added last, so it sees the final answer of every question, including errors.
+app.add_middleware(interaction_log.InteractionMiddleware)
 
 
 @app.get("/properties/{biz_key}/unit-count", dependencies=[Depends(verify_secret_key)])
@@ -944,15 +996,23 @@ _AI_STATUS = {"ai_timeout": 504, "ai_unavailable": 503, "ai_bad_response": 502, 
 
 @app.post("/ask-ai", dependencies=[Depends(verify_secret_key)])
 def ask_ai(req: AskAIRequest):
+    track = perf.Track("ask-ai")
     try:
-        with perf.Track("ask-ai"):
-            return _ask_ai(req)
+        with track:
+            try:
+                return _ask_ai(req)
+            except Exception as e:
+                interaction_log.capture_error(e)
+                interaction_log.note(failed_step=track.step_name)
+                raise
+            finally:
+                interaction_log.note(steps_ms=track.steps)
     except HTTPException:
         raise
     except ai_service.IntentServiceError as e:
         raise errors.fail(_AI_STATUS.get(e.code, 503), e.code)
     except Exception as e:
-        rid = errors.new_request_id()
+        rid = interaction_log.reference() or errors.new_request_id()
         logger.exception("ask-ai failed [%s]", rid)
         status, code = errors.classify_exception(e)
         raise errors.fail(status, code, request_id=rid)
@@ -1761,9 +1821,11 @@ def _scrub_nan(value):
 
 @app.post("/save-chat", dependencies=[Depends(verify_secret_key)])
 def save_chat(req: SaveChatRequest):
-    """Save a response: kept in the user's history store, and sent on to SAVECHAT_URI when one is configured.
+    """Save a response in MongoDB, and send a copy to SAVECHAT_URI when one is configured.
 
-    Succeeds when at least one of the two worked; "stored" and "forwarded" say which.
+    With MongoDB configured, only a record that is in MongoDB (or safely waiting for it) counts as saved. "database" is "stored" once MongoDB has confirmed the write,
+    "spooled" when MongoDB is down and the record waits on disk, "rejected" or "lost" when it failed, and null
+    when MongoDB is not configured; only then is the response kept in a file ("stored").
     """
     saved_at = datetime.now(timezone.utc).isoformat()
     try:
@@ -1781,7 +1843,12 @@ def save_chat(req: SaveChatRequest):
         logger.exception("Saving chat failed: payload is not serialisable")
         raise errors.fail(400, "invalid_request", "The response could not be prepared for saving.")
 
-    stored = history_service.store_saved_response(req.user_id, clean)
+    stored = False if mongo_store.configured() else history_service.store_saved_response(req.user_id, clean)
+    try:
+        database = interaction_log.save_response(clean)
+    except Exception:
+        logger.exception("Saving to MongoDB failed")
+        database = "lost"
 
     forwarded = None
     if settings.SAVECHAT_URI:
@@ -1808,8 +1875,12 @@ def save_chat(req: SaveChatRequest):
             if resp.status_code < 500:
                 break
         if not forwarded:
-            logger.error("Forwarding saved chat to SAVECHAT_URI failed: %s", last_error)
+            logger.error("Forwarding saved chat to SAVECHAT_URI failed: %s", mongo_store.redact(last_error))
 
-    if not stored and not forwarded:
+    if mongo_store.configured():
+        saved = database in ("stored", "spooled")
+    else:
+        saved = stored or forwarded
+    if not saved:
         raise errors.fail(502, "save_failed")
-    return {"saved": True, "saved_at": saved_at, "stored": stored, "forwarded": forwarded}
+    return {"saved": True, "saved_at": saved_at, "stored": stored, "forwarded": forwarded, "database": database}

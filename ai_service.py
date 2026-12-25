@@ -8,6 +8,7 @@ from typing import Optional
 import requests
 from requests.adapters import HTTPAdapter
 import financial_service
+import interaction_log
 import prompt_builder
 from cache import KeyedTTLCache
 from config import settings, validate_ask_ai_settings
@@ -71,6 +72,7 @@ def _record_failure(code: str, error: Exception) -> None:
     info = _describe_failure(error)
     info.update({"code": code, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
     _ai_state["last_error"] = info
+    interaction_log.note_model(error=dict(info))
     hint = {
         401: "the API key is wrong or not valid for this endpoint",
         403: "the key has no access to this model or endpoint",
@@ -195,12 +197,14 @@ def _call_model(user_query: str, catalog: str = "", context: str = "", repair_of
         "reasoning_tokens": usage.get("reasoning_tokens", details.get("reasoning_tokens")),
     }
     logger.info("Ask AI model call: %s", _ai_state["last_call"])
+    answer = message.get("content") or ""
     calls = message.get("tool_calls") or []
     if calls:
         arguments = (calls[0].get("function") or {}).get("arguments")
         if isinstance(arguments, str) and arguments.strip():
-            return arguments
-    return message.get("content") or ""
+            answer = arguments
+    interaction_log.note_model(raw_response=answer, call=dict(_ai_state["last_call"]))
+    return answer
 
 
 def _strip_reasoning(raw: str) -> str:
@@ -455,6 +459,7 @@ def _resolve_intent_uncached(user_query: str, catalog: str = "", context: str = 
             raise IntentServiceError("ai_timeout")
         except Exception as e:
             logger.error("Ask AI repair call failed: %s: %s", type(e).__name__, e)
+            interaction_log.note_model(error=_describe_failure(e))
     if parsed is None:
         logger.error("Ask AI returned no parseable JSON | raw=%s", raw[:500])
         raise IntentServiceError("ai_bad_response")
