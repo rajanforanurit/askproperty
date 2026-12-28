@@ -10,7 +10,7 @@ from property_service import get_by_bizkey
 
 logger = logging.getLogger(__name__)
 
-HIDDEN_VALUE_FIELDS = ["ProfitCenterCategoryCurrent"]
+HIDDEN_VALUE_FIELDS = ["ProfitCenterCategoryCurrent", "AverageDollarPerUnit"]
 
 DEFAULT_COMPARISON_FIELDS = [
     "PropertyBizKey",
@@ -119,7 +119,8 @@ def build_comparison(
         row = {field: record.get(field) for field in fields}
         # Not a comparison column; the visual's Profit Center Category filter needs it on every row.
         for hidden in HIDDEN_VALUE_FIELDS:
-            row.setdefault(hidden, record.get(hidden))
+            if hidden in record:
+                row.setdefault(hidden, record[hidden])
         if include_units:
             row["Units"] = units.get(str(record["PropertyBizKey"]))
         rows.append(row)

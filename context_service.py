@@ -8,21 +8,32 @@ The state describes the LAST SUCCESSFUL result and how it was built, so every fo
   result_keys                        the ACTIVE selection, reference properties included
   excluded_keys                      properties the user removed
   constraints / metric_constraints / sort / count     refinements applied on top of the pool
-  location / radius_miles / period / metrics / fields / chart             the rest of the search context
+  location / radius_miles / period / view / metrics / fields / chart      the rest of the search context
+  asked                              every question of this conversation, oldest first
+  history                            the earlier selections, for "undo that" (one step per question that changed it)
 
 A failed or empty answer never changes it: `preserved()` hands back the previous state untouched.
 """
 import re
 from typing import Optional
 
-STATE_VERSION = 2
-MAX_KEYS = 300
-MAX_QUERIES = 4
+STATE_VERSION = 3
+MAX_KEYS = 600
+MAX_QUERIES = 6
+MAX_ASKED = 30
+MAX_HISTORY = 8
+MAX_ON_SCREEN = 25  # rows listed by name for the AI model
 
 EDIT_OPERATIONS = ("remove", "add", "replace", "keep_only")
-STATE_OPERATIONS = EDIT_OPERATIONS + ("refine", "analyze", "reset")
+STATE_OPERATIONS = EDIT_OPERATIONS + ("refine", "analyze", "reset", "undo")
 # Operations that make no sense without existing results; the others fall back to a new search.
-NEEDS_STATE = ("remove", "replace", "keep_only", "reset")
+NEEDS_STATE = ("remove", "replace", "keep_only", "reset", "undo")
+# What "undo" brings back.
+SNAPSHOT_FIELDS = ("original_query", "reference_keys", "reference_point", "result_keys", "pool_keys", "base_keys", "excluded_keys",
+                   "radius_miles", "location", "constraints", "metric_constraints", "sort", "count", "intent", "period",
+                   "view", "metrics", "fields", "chart")
+# A question that changes none of these (for example "what is the average payroll?") is not a step to undo.
+_SELECTION_FIELDS = ("reference_keys", "reference_point", "result_keys", "constraints", "metric_constraints", "sort", "period", "view", "radius_miles")
 
 PRONOUN_RE = re.compile(
     r"\b(these|those|them|their|they|it|its|same|that property|this property|the selected|selected propert\w+|"
@@ -67,7 +78,21 @@ def _point(raw) -> Optional[dict]:
     return {"lat": lat, "lng": lng, "label": str(raw.get("label") or "")[:200], "source": str(raw.get("source") or "")[:20]}
 
 
-def clean(raw) -> Optional[dict]:
+def snapshot(ctx: dict) -> dict:
+    return {k: ctx.get(k) for k in SNAPSHOT_FIELDS}
+
+
+def with_history(prev: Optional[dict], new: dict) -> list:
+    """The undo steps after `new` replaced `prev`."""
+    if not prev:
+        return []
+    steps = list(prev.get("history") or [])
+    if any(prev.get(k) != new.get(k) for k in _SELECTION_FIELDS):
+        steps.append(snapshot(prev))
+    return steps[-MAX_HISTORY:]
+
+
+def clean(raw, _nested: bool = False) -> Optional[dict]:
     """Validate client-supplied context. Anything unexpected is dropped, never trusted."""
     if not isinstance(raw, dict):
         return None
@@ -95,7 +120,14 @@ def clean(raw) -> Optional[dict]:
         "fields": [str(m)[:40] for m in raw.get("fields", [])][:16] if isinstance(raw.get("fields"), list) else [],
         "chart": raw.get("chart") if isinstance(raw.get("chart"), dict) else None,
         "last_operation": str(raw.get("last_operation") or "")[:20],
+        "view": raw.get("view") if raw.get("view") in ("actual", "budget", "both") else None,
+        "asked": [str(q)[:300] for q in raw["asked"]][-MAX_ASKED:] if isinstance(raw.get("asked"), list) else [],
+        "last_answer": str(raw.get("last_answer") or "")[:300],
+        "history": [],
     }
+    if not _nested:
+        steps = [clean(s, True) for s in _dicts(raw.get("history"), MAX_HISTORY)]
+        ctx["history"] = [snapshot(s) for s in steps if s]
     radius = _number(raw.get("radius_miles"))
     ctx["radius_miles"] = radius if radius and 0 < radius <= 500 else None
     count = _number(raw.get("count"))
@@ -110,6 +142,26 @@ def clean(raw) -> Optional[dict]:
         ctx["base_keys"] = [k for k in ctx["result_keys"] if k not in refs]
     if not ctx["reference_keys"] and not ctx["result_keys"] and not ctx["location"] and not ctx["reference_point"]:
         return None
+    return ctx
+
+
+def on_screen(ctx: Optional[dict], screen_keys: Optional[list], visible: set) -> Optional[dict]:
+    """The state as the user sees it: rows hidden by the Filter pane are not part of the conversation, and the
+    selection is in the order of the list on screen ("the first three")."""
+    if not ctx:
+        return None
+    ctx = dict(ctx)
+    refs = set(ctx["reference_keys"])
+    shown = _keys(screen_keys) if screen_keys is not None else None
+    for field in ("pool_keys", "base_keys", "excluded_keys"):
+        ctx[field] = [k for k in ctx[field] if k in visible or (shown is not None and k in shown)]
+    current = [k for k in ctx["result_keys"] if k not in refs]
+    if shown is not None:
+        order = {k: i for i, k in enumerate(shown)}
+        current = sorted((k for k in current if k in order), key=order.get)
+    else:
+        current = [k for k in current if k in visible]
+    ctx["result_keys"] = ctx["reference_keys"] + current
     return ctx
 
 
@@ -141,7 +193,7 @@ def describe_filters(constraints: list, metric_constraints: list) -> list:
     return out
 
 
-def prompt_summary(ctx: Optional[dict], name_of, hints: Optional[list] = None) -> str:
+def prompt_summary(ctx: Optional[dict], name_of, hints: Optional[list] = None, screen: Optional[list] = None) -> str:
     """The compact state block for the intent parser: only what a follow-up needs to be understood."""
     if not ctx:
         return ""
@@ -153,9 +205,12 @@ def prompt_summary(ctx: Optional[dict], name_of, hints: Optional[list] = None) -
 
     lines = []
     if ctx["original_query"]:
-        lines.append(f"Original question: {ctx['original_query']}")
-    if ctx["last_query"] and ctx["last_query"] != ctx["original_query"]:
-        lines.append(f"Previous question: {ctx['last_query']}")
+        lines.append(f"This search started with: {ctx['original_query']}")
+    earlier = [q for q in ctx["topic_queries"] if q != ctx["original_query"]]
+    if earlier:
+        lines.append("Follow-ups since, oldest first: " + " | ".join(q[:120] for q in earlier))
+    if ctx["last_answer"]:
+        lines.append(f"Last answer shown: {ctx['last_answer'][:200]}")
     if ctx["reference_keys"]:
         lines.append(f"Reference property ({len(ctx['reference_keys'])}, always kept): {names(ctx['reference_keys'])}")
     elif ctx["reference_point"]:
@@ -166,12 +221,22 @@ def prompt_summary(ctx: Optional[dict], name_of, hints: Optional[list] = None) -
         lines.append(f"Search radius: {ctx['radius_miles']:g} miles")
     active = active_keys(ctx)
     if active:
-        lines.append(f"Current selection ({len(active)} of {len(ctx['pool_keys'])} retrieved): {names(active)}")
+        refs = set(ctx["reference_keys"])
+        rows = list(ctx["result_keys"])
+        listed = [f"{i}. {name_of(k)}{' (reference)' if k in refs else ''}" for i, k in enumerate(rows[:MAX_ON_SCREEN], 1) if name_of(k)]
+        more = f" (+{len(rows) - MAX_ON_SCREEN} more)" if len(rows) > MAX_ON_SCREEN else ""
+        lines.append(f"Rows on screen, in this order ({len(rows)}): " + "; ".join(listed) + more)
     if ctx["excluded_keys"]:
         lines.append(f"Removed by the user: {names(ctx['excluded_keys'], 8)}")
     filters = describe_filters(ctx["constraints"], ctx["metric_constraints"])
     if filters:
         lines.append("Active filters: " + "; ".join(filters))
+    if ctx["sort"]:
+        lines.append(f"Sorted by: {ctx['sort'].get('metric')} {ctx['sort'].get('direction')}")
+    if ctx["period"] and ctx["period"].get("from"):
+        lines.append(f"Expense period: {ctx['period']['from']} to {ctx['period']['to']}")
+    if ctx["view"] == "both":
+        lines.append("The expense report shows budget against actual.")
     for hint in hints or []:
         lines.append(hint)
     return "\n".join(lines)
@@ -185,6 +250,12 @@ def decide(parsed: dict, ctx: Optional[dict], query: str) -> dict:
         return {"use": "state", "new_topic": False, "refine": False, "operation": operation}
     if not ctx:
         return {"use": "none", "new_topic": True, "refine": False, "operation": "new"}
+    anchored = bool(ctx["reference_keys"] or ctx["reference_point"] or ctx["location"])
+    if operation in ("refine", "analyze") and parsed.get("max_distance_miles") and anchored:
+        # "make it 15 miles and only conventional" changes the distance too: that needs a new search around the same
+        # reference. The current list only holds what the old distance found.
+        parsed["intent"] = "nearest"
+        return {"use": "reference", "new_topic": False, "refine": False, "operation": "new"}
     if operation in STATE_OPERATIONS:
         return {"use": "state", "new_topic": False, "refine": False, "operation": operation}
 
@@ -201,8 +272,10 @@ def decide(parsed: dict, ctx: Optional[dict], query: str) -> dict:
         # "what about 15 miles?" re-measures from the original reference, not from the previous matches.
         use = "reference"
 
-    if use == "reference" and not (ctx["reference_keys"] or ctx["reference_point"]):
+    if use == "reference" and not anchored:
         use = "results"
+    if use == "reference" and parsed.get("max_distance_miles") and not parsed.get("property_names"):
+        parsed["intent"] = "compare" if parsed.get("intent") == "compare" else "nearest"
     if use == "results" and not ctx["result_keys"]:
         use = "reference" if ctx["reference_keys"] else "none"
 
@@ -288,10 +361,16 @@ def next_context(prev: Optional[dict], decision: dict, query: str, plan: dict,
         "fields": plan.get("fields") or (prev["fields"] if continuing and prev else []),
         "chart": {"type": plan["chart"], "metric": plan.get("chart_metric")} if plan.get("chart") else (prev["chart"] if continuing and prev else None),
         "last_operation": plan.get("operation") or "new",
+        "view": plan.get("view") if plan.get("view") in ("budget", "both") else None,
+        "asked": ((prev["asked"] if prev else []) + [query[:300]])[-MAX_ASKED:],
+        "last_answer": "",
+        "history": [],
     }
     if patch:
         ctx.update(patch)
         ctx["result_keys"] = _keys(ctx["reference_keys"] + [k for k in ctx["result_keys"] if k not in set(ctx["reference_keys"])])
+    if not (patch and "history" in patch):
+        ctx["history"] = with_history(prev, ctx)
     return ctx
 
 
@@ -310,4 +389,5 @@ def after_manual_selection(prev: Optional[dict], selected_keys: list) -> Optiona
         "pool_keys": _keys(prev["pool_keys"] + [k for k in keys if k not in set(prev["pool_keys"])]),
         "excluded_keys": _keys(excluded),
     })
+    out["history"] = with_history(prev, out)
     return out

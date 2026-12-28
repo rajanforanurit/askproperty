@@ -12,7 +12,7 @@ by the backend. Instead of one ever-growing static prompt, the prompt is assembl
 """
 import re
 
-OPERATIONS = ("new", "refine", "remove", "add", "replace", "keep_only", "analyze", "reset")
+OPERATIONS = ("new", "refine", "remove", "add", "replace", "keep_only", "analyze", "reset", "undo")
 
 # Single source of truth for the structured output. Used for "tools" / "json_object" modes and checked against
 # the schema text below by the test-suite so the two cannot drift.
@@ -70,7 +70,7 @@ Schema (omit fields that do not apply):
 }"""
 
 FOLLOW_SCHEMA = """,
-  "operation": "new" | "refine" | "remove" | "add" | "replace" | "keep_only" | "analyze" | "reset",
+  "operation": "new" | "refine" | "remove" | "add" | "replace" | "keep_only" | "analyze" | "reset" | "undo",
   "edit_names": ["string"],
   "with_names": ["string"],
   "context_ref": "none" | "results" | "reference",
@@ -102,18 +102,23 @@ Metric rules (from unit data):
 
 FOLLOW_UP = """
 This conversation already has results (see "Conversation state"). Decide how the question relates to them and set "operation":
-- "remove": take named properties out of the current selection. edit_names = names as typed.
+- "remove": take properties out of the current selection. edit_names = names as typed, or the user's words for them ("the second one", "the oldest").
 - "add": put named properties into the selection. edit_names = names as typed.
 - "replace": swap properties: edit_names = the ones to remove, with_names = the ones to add.
 - "keep_only": the selection should be exactly the named properties ("just A and B", "only compare these two"). edit_names = names.
 - "refine": narrow or reorder the CURRENT results by conditions, count or sort ("more than 200 units", "only Class A", "exclude Reston", "top 5 by units"). Put the conditions in constraints / metric_constraints / sort / nearby_count. Do not set location.
 - "analyze": work with the current selection unchanged: compare it, show its expenses/financials/budget, chart it. Set data_view for financial questions; intent "compare" when asked to compare.
 - "reset": return to the original results ("start over", "show everything again").
+- "undo": take back only the last change ("undo that", "go back one step").
 - "new": the question is independent (new place, new property, new topic), or only changes the distance ("what about 15 miles?" -> context_ref "reference", max_distance_miles).
 Rules:
 - Names go in edit_names / with_names for remove, add, replace, keep_only; copy them as typed (use the exact spelling from "Names in the question" when listed). Never copy names from the state into property_names.
 - context_ref: "results" when the question refers to the properties shown, "reference" when it refers to the original/anchor property or search point, otherwise "none". new_topic: false when the question builds on the state.
 - include_nearby: true when nearby properties should be added to named or referenced ones.
+- Positions ("the first three", "number 2") count the rows on screen in the order listed in the state, starting at 1. Put the full names of those rows in edit_names.
+- A question about the rows on screen ("which has the highest payroll", "why is X more expensive", "how many are left", "average insurance cost") is "analyze". The system calculates the answer.
+- "the same for <place or property>": operation "new" with that place in location (or name in property_names); the system keeps the earlier filters and sorting.
+- A new distance together with other changes: set max_distance_miles AND the constraints.
 - When unsure whether it edits the selection or starts a new search, prefer the operation that keeps the existing selection.
 """
 
@@ -151,6 +156,16 @@ EXAMPLES = [
      '{"intent":"list","operation":"analyze","visualization":"bar","chart_metric":"units","context_ref":"results","new_topic":false}'),
     ("state", "What about 15 miles?",
      '{"intent":"nearest","operation":"new","max_distance_miles":15,"context_ref":"reference","new_topic":false}'),
+    ("state", "Compare the first three",
+     '{"intent":"compare","operation":"keep_only","edit_names":["<row 1 name>","<row 2 name>","<row 3 name>"],"context_ref":"results","new_topic":false}'),
+    ("state", "Which of these has the highest payroll per unit?",
+     '{"intent":"compare","operation":"analyze","data_view":"actual","context_ref":"results","new_topic":false}'),
+    ("state", "Within 15 miles instead, only class <a value>",
+     '{"intent":"nearest","operation":"new","max_distance_miles":15,"constraints":[{"field":"AssetType","op":"eq","value":"<a value>"}],"context_ref":"reference","new_topic":false}'),
+    ("state", "Now do the same for <City>",
+     '{"intent":"list","operation":"new","location":{"text":"<City>","type":"city"},"context_ref":"none","new_topic":true}'),
+    ("state", "Undo the last change",
+     '{"intent":"list","operation":"undo","context_ref":"results","new_topic":false}'),
     ("state", "Start over with the original results",
      '{"intent":"list","operation":"reset","context_ref":"results","new_topic":false}'),
     ("state", "Compare these with nearby properties within 10 miles",

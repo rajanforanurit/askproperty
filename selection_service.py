@@ -209,3 +209,11 @@ def records_for(keys: list, origin: Optional[tuple], sort: Optional[dict] = None
         return [query_service.clean_record(r) for r in frame.to_dict(orient="records")]
     out.sort(key=lambda r: (r.get("distance_miles") is None, r.get("distance_miles") or 0, str(r.get("PropertyName"))))
     return out
+
+
+def fuzzy_key(text: str, universe: dict) -> Optional[str]:
+    """A misspelled name ("Uptwon Squre"), when only one property can be meant."""
+    hits = property_service.search_by_name(text, limit=5)
+    hits = [h for h in hits if str(h["PropertyBizKey"]) in universe]
+    names = {str(h["PropertyName"]).lower() for h in hits}
+    return str(hits[0]["PropertyBizKey"]) if len(names) == 1 else None

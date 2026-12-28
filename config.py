@@ -70,7 +70,7 @@ class Settings:
 
     CACHE_TTL_SECONDS: int = int(os.getenv("CACHE_TTL_SECONDS", "900"))
     FINANCIAL_CACHE_TTL_SECONDS: int = int(os.getenv("FINANCIAL_CACHE_TTL_SECONDS", "900"))
-    FINANCIAL_CACHE_MAX_ENTRIES: int = int(os.getenv("FINANCIAL_CACHE_MAX_ENTRIES", "256"))
+    FINANCIAL_CACHE_MAX_ENTRIES: int = int(os.getenv("FINANCIAL_CACHE_MAX_ENTRIES", "6000"))
 
     ACTIVE_STATUSES: list = os.getenv("ACTIVE_STATUSES", "Active,Stabilizing,Lease-Up").split(",")
 
@@ -94,6 +94,17 @@ class Settings:
     MAX_NEARBY_COUNT: int = int(os.getenv("MAX_NEARBY_COUNT", "20"))
     RADIUS_RESULT_CAP: int = int(os.getenv("RADIUS_RESULT_CAP", "50"))
     DEFAULT_SELECTED_COUNT: int = int(os.getenv("DEFAULT_SELECTED_COUNT", "6"))
+    # Lists and place searches tick every match, up to this many (the expense report is loaded for the ticked ones).
+    LIST_SELECTED_COUNT: int = int(os.getenv("LIST_SELECTED_COUNT", "25"))
+    # Profit Center Category shown when the visual does not say which ones its Filter shows (comma separated).
+    # Must match the visual's own default, so counts, "the first three" and the screen always agree. "*" = all.
+    DEFAULT_PROFIT_CENTERS: list = [
+        v.strip() for v in os.getenv("DEFAULT_PROFIT_CENTERS", "Residential").split(",") if v.strip()
+    ]
+    # Optional column of the property table with the real "Average $ /unit" figure. Empty = the column is not shown.
+    AVG_PER_UNIT_COLUMN: str = os.getenv("AVG_PER_UNIT_COLUMN", "").strip().strip("[]")
+    # Clear follow-ups ("undo that", "sort by units", "remove the second one") are understood without the AI model.
+    QUICK_FOLLOW_UPS: bool = os.getenv("QUICK_FOLLOW_UPS", "true").strip().lower() in ("1", "true", "yes", "on")
     DEFAULT_REFERENCE_RADIUS_MILES: float = float(os.getenv("DEFAULT_REFERENCE_RADIUS_MILES", "10"))
 
     GEOCODE_PROVIDER: str = os.getenv("GEOCODE_PROVIDER", "").strip().lower()

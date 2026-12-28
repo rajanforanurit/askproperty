@@ -143,6 +143,22 @@ class KeyedTTLCache:
                         self._store.pop(stale_key, None)
             return value
 
+    def peek(self, key: Hashable) -> Any:
+        """The cached value, or None. Never loads."""
+        with self._lock:
+            entry = self._fresh(key)
+            return entry[1] if entry is not None else None
+
+    def put_many(self, values: dict) -> None:
+        now = time.time()
+        with self._lock:
+            for key, value in values.items():
+                self._store[key] = (now, value)
+            overflow = len(self._store) - self._max_entries
+            if overflow > 0:
+                for stale_key, _ in sorted(self._store.items(), key=lambda item: item[1][0])[:overflow]:
+                    self._store.pop(stale_key, None)
+
     def clear(self):
         with self._lock:
             self._store.clear()

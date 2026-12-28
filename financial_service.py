@@ -314,7 +314,7 @@ def _clean_keys(biz_keys) -> list:
 
 
 def _property_lookup(keys: list) -> dict:
-    df = property_service.get_all_properties()
+    df = property_service.get_all_properties(scoped=False)
     subset = df[df["PropertyBizKey"].isin(keys)]
     units = property_service.get_units_map()
     result = {}
@@ -386,8 +386,23 @@ def _fetch_amounts(kind: str, keys: list, ym_from: int, ym_to: int) -> pd.DataFr
 
 
 def _cached_amounts(kind: str, keys: list, ym_from: int, ym_to: int) -> pd.DataFrame:
-    cache_key = ("amounts", kind, tuple(sorted(keys)), ym_from, ym_to)
-    return _data_cache.get(cache_key, lambda: _fetch_amounts(kind, keys, ym_from, ym_to))
+    """Amounts per property and month. Every property is cached on its own, so removing, filtering, sorting or
+    undoing costs no query at all, and adding one property only loads that one."""
+    def key_of(k):
+        return ("amounts", kind, k, ym_from, ym_to)
+
+    parts = {k: _data_cache.peek(key_of(k)) for k in dict.fromkeys(keys)}
+    missing = sorted(k for k, part in parts.items() if part is None)
+    if missing:
+        # Requests for the same properties at the same moment share one query.
+        loaded = _data_cache.get(("load", kind, tuple(missing), ym_from, ym_to),
+                                 lambda: _fetch_amounts(kind, missing, ym_from, ym_to))
+        groups = dict(tuple(loaded.groupby("PropertyBizKey"))) if not loaded.empty else {}
+        fresh = {k: groups.get(k, _empty_frame()) for k in missing}
+        _data_cache.put_many({key_of(k): part for k, part in fresh.items()})
+        parts.update(fresh)
+    filled = [part for part in parts.values() if part is not None and not part.empty]
+    return pd.concat(filled, ignore_index=True) if filled else _empty_frame()
 
 
 class _NoMonth(Exception):

@@ -65,7 +65,7 @@ TABLE_COLUMNS = [
 ]
 
 # Sent with every property row but not shown as a table column: the visual's Filter / Slicer filters on them.
-HIDDEN_VALUE_FIELDS = ["ProfitCenterCategoryCurrent"]
+HIDDEN_VALUE_FIELDS = ["ProfitCenterCategoryCurrent", "AverageDollarPerUnit"]
 
 
 def _canon(value) -> str:

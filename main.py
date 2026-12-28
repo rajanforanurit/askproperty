@@ -1,12 +1,15 @@
 import logging
+import re
 import secrets
 import time
 import json
 from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Literal, Optional
 import numpy as np
 import requests
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
@@ -28,6 +31,8 @@ import location_service
 import context_service
 import layout_service
 import selection_service
+import followup_service
+import answer_service
 import history_service
 import mail_service
 import interaction_log
@@ -39,7 +44,7 @@ from config import settings, validate_secret_key_settings, validate_savechat_set
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Ask Property Data Intelligence API", version="1.28.0")
+app = FastAPI(title="Ask Property Data Intelligence API", version="1.29.0")
 interaction_log.APP_VERSION = app.version
 
 
@@ -85,6 +90,13 @@ class AskAIRequest(BaseModel):
     # When true, /ask-ai answers immediately and tells the client which properties still need financials
     # (financials_pending / financial_keys / financial_view); the client then fetches them separately.
     defer_financials: bool = False
+    # What the visual shows: the categories of its Filter pane, the rows in the order on screen, and the months of
+    # the expense report. Without them the defaults apply, so an older visual keeps working.
+    profit_centers: Optional[list[str]] = None
+    asset_types: Optional[list[str]] = None
+    screen_keys: Optional[list[str]] = None
+    expense_from: Optional[int] = None
+    expense_to: Optional[int] = None
 
 
 class SelectionRequest(BaseModel):
@@ -411,8 +423,11 @@ def properties_in_area(
     south: Optional[float] = None,
     east: Optional[float] = None,
     west: Optional[float] = None,
+    profit_center: Optional[list[str]] = Query(None),
+    asset_type: Optional[list[str]] = Query(None),
 ):
     """Properties inside an area the client already geocoded, with a nearby fallback."""
+    property_service.set_scope(profit_center, asset_type)
     use_bounds = None not in (north, south, east, west) and south <= north and west <= east
     active = property_service.get_all_properties(active_only=True)
     everything = property_service.get_all_properties()
@@ -456,8 +471,9 @@ def properties_in_area(
             found = inside(active)
             use_bounds, radius_miles = use_bounds_before, radius_before
             if not found.empty:
+                n = len(found)
                 info.update(status="nearby", radius_miles=step, matched_by="radius", message=(
-                    f"No properties were found for your requested location. Here are nearby properties you can explore instead (within {step:g} miles)."))
+                    f"There are no properties in {name}. Here {'is the one' if n == 1 else f'are the {n}'} within {step:g} miles of it."))
                 break
         if found.empty:
             widest = settings.LOCATION_FALLBACK_RADII_MILES[-1] if settings.LOCATION_FALLBACK_RADII_MILES else 0
@@ -473,17 +489,18 @@ def properties_in_area(
     pool = [query_service.clean_record(r) for r in found.to_dict(orient="records")]
     if not pool:
         return _empty_response(plan, _Query(f"Properties in {name}"), "no_results", info["message"], "list", info, warnings)
-    selected = _initial_selection(plan, pool, False)
+    selected = _initial_selection(plan, pool, False, listing=True)
     keys = [str(r["PropertyBizKey"]) for r in selected]
-    notes = [info["message"]] if info["message"] else []
-    task = _task(plan, "list", None, selected, "result", None, None, [], [], notes)
+    message = _with_cap(info["message"] or f"Found {_properties(total)} in {name}.", len(pool), len(selected), "closest")
+    task = _task(plan, "list", None, selected, "result", None, None, [], [], [])
+    _prefetch_financials(keys, "actual", None)
     response = {
-        "intent": "search", "results": selected, "unresolved": [], **task, **_selection_payload(plan, _complete_pool(pool, origin=(lat, lng)), selected),
+        "intent": "search", "message": message, "results": selected, "unresolved": [], **task, **_selection_payload(plan, _complete_pool(pool, origin=(lat, lng)), selected),
         "area": {"name": name, "lat": lat, "lng": lng, "radius_miles": radius_miles if not use_bounds else None,
                  "bounds": {"north": north, "south": south, "east": east, "west": west} if use_bounds else None,
                  "total_matches": total if info["status"] == "exact" else len(pool)},
     }
-    return _finalize(response, _Query(f"Properties in {name}"), plan, [], keys, info, warnings)
+    return _finalize(response, _Query(f"Properties in {name}"), plan, [], keys, info, warnings, [str(r["PropertyBizKey"]) for r in pool])
 
 
 @app.get("/properties/{biz_key}", dependencies=[Depends(verify_secret_key)])
@@ -498,9 +515,12 @@ app.add_middleware(
     allow_origins=["*"],
     allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["*"],
+    max_age=7200,  # the browser asks for permission once per two hours instead of before almost every question
 )
-# Added last, so it sees the final answer of every question, including errors.
+# Sees the final answer of every question, including errors.
 app.add_middleware(interaction_log.InteractionMiddleware)
+# Outermost, so the log above keeps readable answers. An answer with the full property list shrinks about tenfold.
+app.add_middleware(GZipMiddleware, minimum_size=1500, compresslevel=5)
 
 
 @app.get("/properties/{biz_key}/unit-count", dependencies=[Depends(verify_secret_key)])
@@ -608,7 +628,10 @@ def compare_with_nearest(
     year_month_from: Optional[int] = Query(None),
     year_month_to: Optional[int] = Query(None),
     top_accounts: Optional[int] = Query(None, ge=1, le=500),
+    profit_center: Optional[list[str]] = Query(None),
+    asset_type: Optional[list[str]] = Query(None),
 ):
+    property_service.set_scope(profit_center, asset_type)
     resolved_view = _resolve_view(view)
     try:
         nearest = geo_service.find_nearest_properties(
@@ -618,7 +641,7 @@ def compare_with_nearest(
         raise HTTPException(status_code=404, detail=str(e))
 
     pool = nearest["nearby"]
-    selected = pool[:_selection_size()]
+    selected = pool[:count or _selection_size()]
     all_keys = [nearest["target"]["PropertyBizKey"]] + [p["PropertyBizKey"] for p in selected]
     comparison = comparison_service.build_comparison(all_keys)
 
@@ -632,7 +655,33 @@ def compare_with_nearest(
     return response
 
 
-MAX_FINANCIAL_PROPERTIES = 25
+MAX_SELECTED = 50  # properties ticked at once, next to the reference property
+MAX_FINANCIAL_PROPERTIES = MAX_SELECTED + 1
+
+_prefetch_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="prefetch")
+
+
+def _prefetch_financials(keys: list, view: str, period: Optional[tuple]) -> None:
+    """The visual asks for these figures as soon as it has the answer. Starting now means they are ready, or at
+    least on their way: both requests share one query."""
+    def run():
+        try:
+            financial_service.compare_financials(keys, view, *(period or (None, None)))
+        except Exception as e:
+            logger.info("Expense figures could not be loaded ahead: %s", type(e).__name__)
+    if keys:
+        try:
+            _prefetch_pool.submit(run)
+        except RuntimeError:
+            pass  # the app is stopping
+
+
+def _properties(n: int) -> str:
+    return f"{n} property" if n == 1 else f"{n} properties"
+
+
+def _with_cap(message: str, found: int, ticked: int, which: str = "first") -> str:
+    return f"{message} The {which} {ticked} are ticked; tick others to add them." if found > ticked else message
 
 
 def _dedupe(items: list) -> list:
@@ -646,7 +695,10 @@ def _dedupe(items: list) -> list:
 def _nearby_error(error: Exception) -> HTTPException:
     text = str(error)
     if "coordinates" in text:
-        return errors.fail(422, "no_coordinates", text.replace("Property with PropertyBizKey", "Property"))
+        name = text.split("'")[1] if text.startswith("Property '") and text.count("'") == 2 else re.sub(r"^Property '(.+)' \(.*$", r"\1", text)
+        return errors.fail(422, "no_coordinates",
+                           f"{name} has no map location in the property data, so distances from it can't be measured. "
+                           "Ask for its city or market instead.")
     return errors.fail(404, "not_found", text)
 
 
@@ -709,6 +761,7 @@ def _financial_bundle(keys: list, view: Optional[str], req: "AskAIRequest") -> t
     if len(keys) > len(limited):
         notes.append(f"Financial figures are shown for the first {len(limited)} of {len(keys)} properties.")
     if getattr(req, "defer_financials", False):
+        _prefetch_financials(limited, view, answer_service.current_period())
         return {"financials_pending": True, "financial_keys": limited, "financial_view": view}, notes
     payload = _financial_payload(limited, view, req.year_month_from, req.year_month_to, req.top_accounts)
     return payload, notes
@@ -744,7 +797,7 @@ def _with_distances(records: list, origin: Optional[dict]) -> list:
 def _named_pool(named: list) -> list:
     """Explicitly requested properties first, then every other property in the database."""
     seen = {str(p["PropertyBizKey"]) for p in named}
-    everything = property_service.get_all_properties().sort_values("PropertyName").to_dict(orient="records")
+    everything = property_service.get_all_properties(scoped=False).sort_values("PropertyName").to_dict(orient="records")
     rest = [r for r in everything if str(r["PropertyBizKey"]) not in seen]
     return list(named) + rest
 
@@ -773,6 +826,8 @@ def _selection_payload(plan: dict, pool: list, selected: list, subject_key: Opti
             "subject_key": subject_key if len(pinned) <= 1 else None,
             "pinned_keys": pinned,
             "total_available": len(properties),
+            # The ticked properties are exactly these: the visual shows them as sent.
+            "authoritative": True,
         },
     }
 
@@ -811,19 +866,38 @@ def _build_plan(req: "AskAIRequest") -> dict:
     button_view = _resolve_view(req.view)
     ctx = context_service.clean(req.context)
     names_by_key = property_service.name_lookup() if ctx else {}
-    hints = selection_service.mention_hints(req.query, ctx, names_by_key)
-    summary = context_service.prompt_summary(ctx, lambda k: names_by_key.get(str(k)), hints)
-    catalog = query_service.catalog_prompt()
-    perf.step("ai_model")
-    llm_started = time.perf_counter()
-    parsed = ai_service.resolve_intent(req.query, catalog, summary)
-    llm_ms = round((time.perf_counter() - llm_started) * 1000)
-    perf.step("plan")
-    perf.note(intent=parsed.get("intent"), rule_based=bool(parsed.get("fallback")))
-    intent = parsed["intent"]
+    if ctx:
+        ctx = context_service.on_screen(ctx, req.screen_keys, property_service.visible_keys())
+    screen = _screen_records(ctx)
+    filter_period = (req.expense_from, req.expense_to) if req.expense_from and req.expense_to else None
+    answer_service.set_period(_context_period(ctx) or filter_period)
+
+    parsed, llm_ms = None, 0
+    if settings.QUICK_FOLLOW_UPS:
+        parsed = (followup_service.quick_intent(req.query, ctx, screen, names_by_key) if ctx else None) or followup_service.quick_fresh(req.query)
+    if parsed is None:
+        hints = selection_service.mention_hints(req.query, ctx, names_by_key)
+        summary = context_service.prompt_summary(ctx, lambda k: names_by_key.get(str(k)), hints)
+        catalog = query_service.catalog_prompt()
+        perf.step("ai_model")
+        llm_started = time.perf_counter()
+        parsed = ai_service.resolve_intent(req.query, catalog, summary)
+        llm_ms = round((time.perf_counter() - llm_started) * 1000)
+        perf.step("plan")
+        parsed = followup_service.enrich(parsed, req.query, ctx, screen)
+    if parsed.get("carry_over"):
+        parsed = _carry_over(parsed, ctx)
+    named_period = bool(parsed.get("period"))
+    named_view = parsed.get("data_view")
+    ask = parsed.get("ask")
+    perf.note(intent=parsed.get("intent"), rule_based=bool(parsed.get("fallback")), without_model=bool(parsed.get("quick")))
     decision = context_service.decide(parsed, ctx, req.query)
+    intent = parsed["intent"]
     operation = decision["operation"]
     stateful = operation in context_service.STATE_OPERATIONS
+    if not stateful and ask and ask["kind"] == "extreme" and not parsed.get("sort") and intent == "list" and not parsed["property_names"]:
+        # "Which property in Texas has the highest payroll?": the winner must be among the properties shown.
+        parsed["sort"] = {"metric": ask["measure"], "direction": ask["direction"]}
     ctx_keys = context_service.keys_for(ctx, decision["use"])
     continuing = ctx is not None and not decision["new_topic"]
 
@@ -858,7 +932,8 @@ def _build_plan(req: "AskAIRequest") -> dict:
     if stateful and not sections:
         sections = list(layout_service.SECTIONS)
     # Map, property list and expense comparison are always part of an answer; the model does not choose them.
-    view = button_view or parsed.get("data_view") or ("actual" if sections else None)
+    kept_view = ctx["view"] if ctx and stateful and operation != "reset" else None
+    view = button_view or parsed.get("data_view") or kept_view or ("actual" if sections else None)
     layout = {"focus": layout["focus"], "sections": sections}
 
     constraints, flagged = query_service.sanitize_constraints(raw_constraints, parsed.get("unsupported"))
@@ -880,7 +955,7 @@ def _build_plan(req: "AskAIRequest") -> dict:
     if chart:
         chart_metric = metric_service.resolve_metric(parsed.get("chart_metric") or (ctx["chart"].get("metric") if inherited_chart else None))
         if chart_metric is None:
-            if sort:
+            if sort and sort["metric"] in metric_service.METRICS:
                 chart_metric = sort["metric"]
             elif metric_keys:
                 chart_metric = metric_keys[0]
@@ -891,8 +966,15 @@ def _build_plan(req: "AskAIRequest") -> dict:
 
     display_metrics = metric_service.display_metrics(metric_keys, metric_constraints, sort, chart_metric)
     ym_from, ym_to = _plan_period(req, parsed)
+    expense_period = (ym_from, ym_to) if ym_from and ym_to else None
+    answer_service.set_period(expense_period or filter_period)
 
     return {
+        "ask": ask,
+        "target_keys": parsed.get("target_keys") or [],
+        # Months named in this conversation; they apply to the expense report until the Filter pane is changed.
+        "expense_period": expense_period,
+        "opens": "financial" if (named_period or named_view or (ask and answer_service.is_expense(ask.get("measure")))) else None,
         "llm_ms": llm_ms,
         "parsed": parsed,
         "intent": intent,
@@ -925,6 +1007,45 @@ def _build_plan(req: "AskAIRequest") -> dict:
     }
 
 
+def _context_period(ctx: Optional[dict]) -> Optional[tuple]:
+    period = (ctx or {}).get("period") or {}
+    try:
+        return unit_service.normalize_period(period.get("from"), period.get("to")) if period.get("from") else None
+    except ValueError:
+        return None
+
+
+def _screen_records(ctx: Optional[dict]) -> list:
+    """The rows on screen, in their order, with distances from the reference."""
+    if not ctx:
+        return []
+    origin = selection_service.origin_of(ctx)
+    records = [query_service.clean_record(r) for r in property_service.get_many(ctx["result_keys"])]
+    return _with_distances(records, {"Latitude": origin[0], "Longitude": origin[1]}) if origin else records
+
+
+_PLACE_FIELDS = ("State", "City", "Market", "MSA")
+
+
+def _carry_over(parsed: dict, ctx: dict) -> dict:
+    """"Do the same for Austin": a new place or property with the filters, sorting and months of the search before."""
+    mine = {c.get("field") for c in parsed.get("constraints") or [] if isinstance(c, dict)}
+    parsed["constraints"] = list(parsed.get("constraints") or []) + [
+        c for c in ctx["constraints"] if c.get("field") not in _PLACE_FIELDS and c.get("field") not in mine]
+    parsed["metric_constraints"] = context_service.merge_metric_constraints(ctx["metric_constraints"], parsed.get("metric_constraints") or [])
+    parsed["sort"] = parsed.get("sort") or ctx["sort"]
+    parsed["nearby_count"] = parsed.get("nearby_count") or ctx["count"]
+    parsed["data_view"] = parsed.get("data_view") or ctx["view"]
+    parsed["period"] = parsed.get("period") or ctx["period"]
+    parsed["operation"], parsed["context_ref"], parsed["new_topic"] = "new", "none", True
+    if parsed.get("property_names") and ctx["reference_keys"]:
+        parsed["intent"] = "compare" if ctx["intent"] == "compare" else "nearest"
+        parsed["include_nearby"] = True
+    if ctx["radius_miles"] and (parsed.get("property_names") or not ctx["reference_keys"]):
+        parsed["max_distance_miles"] = parsed.get("max_distance_miles") or ctx["radius_miles"]
+    return parsed
+
+
 def _period_notes(plan: dict) -> tuple:
     if not plan["display_metrics"]:
         return None, []
@@ -936,10 +1057,8 @@ def _period_notes(plan: dict) -> tuple:
         return None, ["Unit data is not available, so unit-based metrics could not be calculated."]
     if period["source"] == "product_table":
         return period, ["Unit counts come from the property table because monthly unit data is unavailable."]
-    note = (
-        f"Unit metrics are averages over {period['year_month_from']} to {period['year_month_to']} "
-        f"({period['calendar_days']} calendar days): total unit-days divided by calendar days."
-    )
+    months = answer_service.period_text(period)
+    note = f"Unit counts are {'averages for ' if period['year_month_from'] != period['year_month_to'] else 'for '}{months}."
     return period, [note]
 
 
@@ -997,6 +1116,7 @@ _AI_STATUS = {"ai_timeout": 504, "ai_unavailable": 503, "ai_bad_response": 502, 
 @app.post("/ask-ai", dependencies=[Depends(verify_secret_key)])
 def ask_ai(req: AskAIRequest):
     track = perf.Track("ask-ai")
+    property_service.set_scope(req.profit_centers, req.asset_types)
     try:
         with track:
             try:
@@ -1022,7 +1142,7 @@ def _complete_pool(pool: list, anchors: Optional[list] = None, origin: Optional[
                    exclude: Optional[list] = None) -> list:
     """The selection list always shows every property; a distance or filter only decides what is ticked."""
     skip = {str(r["PropertyBizKey"]) for r in pool} | {str(k) for k in (exclude or [])}
-    frame = property_service.get_all_properties(active_only=True)
+    frame = property_service.get_all_properties(active_only=True, scoped=False)
     rest = frame[~frame["PropertyBizKey"].astype(str).isin(skip)].copy()
     if rest.empty:
         return list(pool)
@@ -1051,15 +1171,19 @@ def _complete_pool(pool: list, anchors: Optional[list] = None, origin: Optional[
     return list(pool) + [query_service.clean_record(r) for r in rest.to_dict(orient="records")]
 
 
-def _initial_selection(plan: dict, pool: list, radius_driven: bool) -> list:
-    """Which properties start ticked: everything the radius qualifies, an explicit count, else the default."""
+def _initial_selection(plan: dict, pool: list, radius_driven: bool, listing: bool = False) -> list:
+    """Which properties start ticked: an explicit count, everything the radius qualifies, every match of a list or
+    place search, else (nearest properties) the default few."""
     if not pool:
         return []
-    if radius_driven:
-        return list(pool)
     count = plan.get("count")
-    size = min(int(count), len(pool)) if count else _selection_size()
-    return pool[:max(1, size)]
+    if count:
+        size = min(int(count), len(pool))
+    elif radius_driven:
+        size = MAX_SELECTED
+    else:
+        size = settings.LIST_SELECTED_COUNT if listing else _selection_size()
+    return pool[:max(1, min(size, MAX_SELECTED))]
 
 
 def _mark_references(response: dict, reference_keys: list) -> dict:
@@ -1105,6 +1229,14 @@ def _finalize(response: dict, req: "AskAIRequest", plan: dict, reference_keys: l
     # An unsuccessful answer (nothing found, not understood, edit refused) never touches the saved state:
     # the client keeps the last successful selection and can simply ask a corrected question.
     failed = bool(response.get("code")) or not (response.get("table") or {}).get("rows")
+    if not failed:
+        if plan.get("expense_period"):
+            response["expense_period"] = {"year_month_from": plan["expense_period"][0], "year_month_to": plan["expense_period"][1]}
+        if plan.get("opens"):
+            response["opens"] = plan["opens"]
+    if response.get("message") and (plan.get("ask") or plan.get("says")):
+        # The words are the answer, so the visual shows the chat panel they appear in.
+        response["read_message"] = True
     response["layout"] = layout_service.enforce(plan["layout"], response)
     if failed:
         response["context"] = context_service.preserved(plan["ctx"])
@@ -1113,6 +1245,7 @@ def _finalize(response: dict, req: "AskAIRequest", plan: dict, reference_keys: l
         response["context"] = context_service.next_context(
             plan["ctx"], plan["decision"], req.query, plan, reference_keys, result_keys, location, pool_keys, state_patch,
         )
+        response["context"]["last_answer"] = str(response.get("message") or "")[:300]
         response["state"] = {"committed": True, "operation": plan.get("operation") or "new"}
     return response
 
@@ -1204,9 +1337,12 @@ def _state_response(req: "AskAIRequest", plan: dict, ctx: dict, patch: dict, sel
     task = _task(plan, kind, None, refs + selected, "comparison" if kind == "compare" else "result",
                  ctx["radius_miles"], None, applied, unsupported, notes + fin_notes, metric_applied)
     pool = selection_service.records_for(patch["pool_keys"], origin)
+    if patch.get("sort"):
+        # The list on screen follows the order of this pool: the sorted properties first, then the unticked ones.
+        chosen = {str(r["PropertyBizKey"]) for r in selected}
+        pool = list(selected) + [r for r in pool if str(r["PropertyBizKey"]) not in chosen]
     full = _complete_pool(pool, anchors=refs, origin=origin, exclude=ref_keys)
     selection = _selection_payload(plan, full, selected, ref_keys[0] if len(ref_keys) == 1 else None, ref_keys)
-    selection["selection"]["authoritative"] = True
     response = {
         "intent": "compare" if kind == "compare" else "search", "results": refs + selected, "references": refs,
         "unresolved": unresolved, "message": message, **task, **financials, **selection,
@@ -1216,8 +1352,18 @@ def _state_response(req: "AskAIRequest", plan: dict, ctx: dict, patch: dict, sel
 
 
 def _execute_state_operation(req: AskAIRequest, plan: dict):
-    """remove / add / replace / keep_only / refine / analyze / reset on the existing selection."""
+    """remove / add / replace / keep_only / refine / analyze / reset / undo on the existing selection."""
     ctx, op = plan["ctx"], plan["operation"]
+    if op == "undo" and ctx:
+        if not ctx["history"]:
+            return _fail(plan, req, "nothing_to_undo", "There is nothing to undo: this is where the conversation started.")
+        ctx = plan["ctx"] = {**ctx, **ctx["history"][-1], "history": ctx["history"][:-1]}
+        plan["expense_period"] = _context_period(ctx)
+        plan["ym_from"], plan["ym_to"] = plan["expense_period"] or (None, None)
+        plan["view"] = ctx["view"] or "actual"
+        plan["intent"] = ctx["intent"] or "list"
+        plan["fields"], plan["display_metrics"] = ctx["fields"], [m for m in ctx["metrics"] if m in metric_service.METRICS]
+        answer_service.set_period(plan["expense_period"] or ((req.expense_from, req.expense_to) if req.expense_from and req.expense_to else None))
     if not ctx or not context_service.has_selection(ctx):
         return _fail(plan, req, "no_context",
                      "There are no results to change yet. Start with a search, for example “Find properties in Austin, TX”.")
@@ -1233,10 +1379,26 @@ def _execute_state_operation(req: AskAIRequest, plan: dict):
     ym_from, ym_to = plan["ym_from"], plan["ym_to"]
 
     remove_keys, add_keys = [], []
+    if op in context_service.EDIT_OPERATIONS and op != "replace" and plan["target_keys"]:
+        # The question pointed at exact properties ("the second one", "the oldest", a full name).
+        targets = [k for k in plan["target_keys"] if k in universe]
+        others = [k for k in targets if k not in refs]
+        if op == "remove" and not others:
+            name = universe.get(plan["target_keys"][0], "That property")
+            return _fail(plan, req, "reference_protected",
+                         f"{name} is the reference property for this search, so it stays on the map and in the comparison. "
+                         "Start a new search to use a different reference.")
+        if op == "remove":
+            remove_keys = [k for k in others if k in active]
+            notes += [f"{universe[k]} is not in the current selection." for k in others if k not in active]
+        else:
+            add_keys = others
+        plan["edit_names"] = [universe[k] for k in targets]
     if op in context_service.EDIT_OPERATIONS:
-        removing = plan["edit_names"] if op in ("remove", "replace") else []
-        adding = plan["with_names"] if op == "replace" else plan["edit_names"] if op in ("add", "keep_only") else []
-        if not removing and not adding:
+        named = [] if remove_keys or add_keys or plan["target_keys"] else plan["edit_names"]
+        removing = named if op in ("remove", "replace") else []
+        adding = plan["with_names"] if op == "replace" else named if op in ("add", "keep_only") else []
+        if not removing and not adding and not plan["target_keys"]:
             return _fail(plan, req, "not_understood", "I couldn't tell which properties you meant. Name the properties, for example “Remove Woodburn I”.")
         mentions = []
         if removing:
@@ -1256,6 +1418,10 @@ def _execute_state_operation(req: AskAIRequest, plan: dict):
                              f"{m['name']} is the reference property for this search, so it stays on the map and in the comparison. "
                              "Start a new search to use a different reference.", [m["text"]])
         for side, m in mentions:
+            if m["status"] == "missing":
+                key = selection_service.fuzzy_key(m["text"], scope if side == "remove" else wide)
+                if key:
+                    m = {**m, "status": "resolved", "key": key, "name": universe[key]}
             if m["status"] == "resolved":
                 (remove_keys if side == "remove" else add_keys).append(m["key"])
             elif m["status"] == "outside":
@@ -1263,23 +1429,25 @@ def _execute_state_operation(req: AskAIRequest, plan: dict):
             else:
                 unresolved.append(m["text"])
         remove_keys, add_keys = list(dict.fromkeys(remove_keys)), list(dict.fromkeys(add_keys))
-        needed = (op == "remove" and remove_keys) or (op in ("add", "keep_only") and add_keys) or (op == "replace" and remove_keys and add_keys)
+        needed = (op == "remove" and remove_keys) or (op == "add" and add_keys) or (op == "keep_only" and (add_keys or plan["target_keys"])) or (op == "replace" and remove_keys and add_keys)
         if not needed:
             label = _list_names(unresolved or plan["edit_names"] + plan["with_names"])
-            reason = f"“{label}” isn’t in the current selection." if notes and not unresolved else f"I couldn’t find a property matching {label}."
+            reason = f"{label} isn’t in the current selection." if notes and not unresolved else f"I couldn’t find a property matching {label}."
             return _fail(plan, req, "no_match", reason + " Your selection is unchanged.", unresolved)
         patch = selection_service.apply_edit(ctx, op, remove_keys, add_keys)
-        if op == "add":
-            already = [universe[k] for k in add_keys if k in active]
-            if already and len(already) == len(add_keys):
-                notes.append(f"{_list_names(already)} already in the selection.")
         names_of = lambda ks: _list_names([universe[k] for k in ks if k in universe])
         message = {
             "remove": lambda: f"Removed {names_of(remove_keys)}.",
-            "add": lambda: f"Added {names_of(add_keys)}.",
+            "add": lambda: f"{names_of(add_keys)} {'is' if len(add_keys) == 1 else 'are'} already on screen."
+            if all(k in active for k in add_keys) else f"Added {names_of([k for k in add_keys if k not in active])}.",
             "replace": lambda: f"Replaced {names_of(remove_keys)} with {names_of(add_keys)}.",
-            "keep_only": lambda: f"Showing only {names_of(add_keys)}.",
+            "keep_only": lambda: f"Showing only {names_of([k for k in ctx['reference_keys'] if k in universe] + add_keys)}.",
         }[op]()
+        hidden = [k for k in add_keys if k not in property_service.visible_keys()]
+        if hidden:
+            record = property_service.get_by_bizkey(hidden[0]) or {}
+            category = query_service.clean_value(record.get("ProfitCenterCategoryCurrent")) or "Unspecified"
+            message += f" {universe[hidden[0]]} is in the {category} category, which the Filter hides. Tick that category under Filter to see it."
         final_keys = [k for k in patch["result_keys"] if k not in refs]
     elif op == "refine":
         new_constraints, new_metric = plan["constraints"], plan["metric_constraints"]
@@ -1289,24 +1457,46 @@ def _execute_state_operation(req: AskAIRequest, plan: dict):
         constraints = context_service.merge_constraints(ctx["constraints"], new_constraints)
         metric_constraints = context_service.merge_metric_constraints(ctx["metric_constraints"], new_metric)
         sort, count = plan["sort"] or ctx["sort"], plan["count"] or ctx["count"]
-        found = selection_service.evaluate(ctx, constraints, metric_constraints, sort, count, ym_from, ym_to)
+        candidates = [k for k in ctx["pool_keys"] if k not in set(ctx["excluded_keys"]) and k not in refs]
+        if not (new_constraints or new_metric or plan["count"]):
+            # Only a new order: exactly the properties on screen, sorted.
+            found = {"records": selection_service.records_for(active, selection_service.origin_of(ctx), sort, ym_from, ym_to),
+                     "applied": [], "metric_applied": [], "unsupported": []}
+        else:
+            found = selection_service.evaluate(ctx, constraints, metric_constraints, sort, count, ym_from, ym_to)
         applied, metric_applied = found["applied"], found["metric_applied"]
         unsupported = _dedupe(unsupported + found["unsupported"])
-        label = "; ".join(context_service.describe_filters(constraints, metric_constraints)) or "your request"
+        label = followup_service.spoken(constraints, metric_constraints) or "your request"
         if not found["records"]:
-            return _fail(plan, req, "no_results", f"No properties in the current results match {label}. Your selection is unchanged.")
+            return _fail(plan, req, "no_results", f"None of the {_properties(len(candidates))} in this search match: {label}. Your selection is unchanged.")
         final_keys = [str(r["PropertyBizKey"]) for r in found["records"]]
         patch = {"result_keys": ctx["reference_keys"] + final_keys}
-        message = f"{len(final_keys)} of {len(ctx['pool_keys']) - len(ctx['excluded_keys'])} properties match {label}."
+        order = f"{metric_service.sort_label(sort)}, {'lowest' if sort['direction'] == 'asc' else 'highest'} first" if plan["sort"] else ""
+        if sort and sort["metric"] == "PropertyName" and order:
+            order = "name"
+        if not (new_constraints or new_metric or plan["count"]):
+            message = f"Sorted by {order}."
+        elif new_constraints or new_metric:
+            message = f"{len(final_keys)} of {_properties(len(candidates))} match: {label}." + (f" Sorted by {order}." if order else "")
+        else:
+            message = f"Showing {'the ' if order else ''}{_properties(len(final_keys))}" + (f" by {order}." if order else ".")
+        if ctx["reference_keys"] and len(final_keys) and (new_constraints or new_metric):
+            message += " The reference property always stays."
     elif op == "reset":
         constraints, metric_constraints, sort, count = [], [], None, None
         final_keys = [k for k in ctx["base_keys"] if k not in refs]
         patch = {"result_keys": ctx["reference_keys"] + final_keys, "excluded_keys": []}
-        message = f"Restored the original results ({len(final_keys)} properties)."
+        message = f"Back to the original results: {_properties(len(final_keys))}" + (" next to the reference property." if refs else ".")
+    elif op == "undo":
+        final_keys = active
+        patch = {k: ctx[k] for k in context_service.SNAPSHOT_FIELDS if k not in ("metrics", "fields", "chart")}
+        patch["history"] = ctx["history"]
+        label = followup_service.spoken(constraints, metric_constraints)
+        message = f"Went back one step: {_properties(len(final_keys))}" + (" next to the reference property" if refs else "") + (f" ({label})." if label else ".")
     else:  # analyze: same selection, new view of it
         final_keys = active
         patch = {"result_keys": list(ctx["result_keys"])}
-        message = f"Here is the comparison for the {len(final_keys)} selected {'property' if len(final_keys) == 1 else 'properties'}."
+        message = ""
 
     origin = selection_service.origin_of(ctx)
     selected = selection_service.records_for(final_keys, origin, sort, ym_from, ym_to)
@@ -1315,7 +1505,28 @@ def _execute_state_operation(req: AskAIRequest, plan: dict):
     patch.setdefault("excluded_keys", ctx["excluded_keys"])
     if unresolved:
         notes.append(f"Couldn't match: {', '.join(unresolved)}.")
+    if op == "analyze" and plan["parsed"].get("visualization") and plan["chart"] and not plan["ask"]:
+        message = f"Here is {metric_service.METRICS[plan['chart_metric']]['label'].lower()} as a {plan['chart']} chart."
+    message = _answer(plan, property_service.get_many(ctx["reference_keys"]) + selected, message, ctx) or (
+        f"Here is the comparison for the {_properties(len(final_keys) + len(refs))} on screen.")
     return _state_response(req, plan, ctx, patch, selected, message, applied, metric_applied, unsupported, notes, unresolved)
+
+
+def _answer(plan: dict, records: list, message: str = "", ctx: Optional[dict] = None) -> str:
+    """The message for a question, with what was asked worked out from the figures."""
+    parts = [message] if message else []
+    keys = [str(r["PropertyBizKey"]) for r in records]
+    ask = plan.get("ask")
+    perf.step("answer")
+    if ask:
+        parts.append(answer_service.answer(ask, records, None, ctx) or answer_service.unavailable(ask))
+    elif plan["parsed"].get("data_view") in ("both", "budget") and keys and len(keys) <= MAX_FINANCIAL_PROPERTIES:
+        parts.append(answer_service.budget_summary(keys) or "")
+        plan["says"] = True
+    elif plan["parsed"].get("period") and plan["expense_period"] and plan["opens"]:
+        a, b = plan["expense_period"]
+        parts.append(f"The expense report now covers {answer_service.period_text({'year_month_from': a, 'year_month_to': b})}.")
+    return " ".join(p for p in parts if p)
 
 
 def _execute_location(req: AskAIRequest, plan: dict):
@@ -1331,7 +1542,11 @@ def _execute_location(req: AskAIRequest, plan: dict):
         applied_holder.update(applied=applied, unsupported=unsupported + metric_unsupported, metric_applied=metric_applied)
         return df
 
-    outcome = location_service.search(wanted["text"], wanted.get("type"), plan["radius"], constrain, plan["proximity"])
+    ctx = plan["ctx"]
+    known = None
+    if ctx and ctx["reference_point"] and ctx["location"] and ctx["location"]["requested"] == wanted["text"]:
+        known = ctx["reference_point"]
+    outcome = location_service.search(wanted["text"], wanted.get("type"), plan["radius"], constrain, plan["proximity"], known)
     info = outcome["location"]
     warnings = outcome["warnings"]
     records = outcome["records"]
@@ -1359,16 +1574,21 @@ def _execute_location(req: AskAIRequest, plan: dict):
                    for k in ref_keys if k in by_key or property_service.get_by_bizkey(k) is not None]
     ref_keys = [str(r["PropertyBizKey"]) for r in ref_records]
     pool = [r for r in records if str(r["PropertyBizKey"]) not in set(ref_keys)]
-    selected = _initial_selection(plan, pool, radius_driven)
+    selected = _initial_selection(plan, pool, radius_driven, listing=True)
     keys = ref_keys + [str(r["PropertyBizKey"]) for r in selected]
     financials, fin_notes = _financial_bundle(keys, plan["view"], req)
     unsupported = _dedupe(plan["flagged"] + applied_holder["unsupported"])
     applied_all = applied_holder["applied"] + applied_holder["metric_applied"]
     notes = _task_notes(plan["count"], len(pool), plan["radius"], applied_all, unsupported) + fin_notes
-    if info["message"] and info["status"] in ("nearby", "exact"):
-        notes.insert(0, info["message"])
-    if len(pool) > len(selected):
-        notes.append(f"{len(pool)} properties found; {len(selected)} are selected. Tick others to add them.")
+    filters = followup_service.spoken(applied_holder["applied"], applied_holder["metric_applied"])
+    message = info["message"] or f"Found {_properties(len(pool))} in {wanted['text']}."
+    if filters:
+        message = f"{message.rstrip('.')} ({filters})."
+    message = _with_cap(message, len(pool), len(selected), "closest" if info.get("origin") and not plan["sort"] else "first")
+    if unsupported:
+        message += f" Not applied: {'; '.join(unsupported[:3])}."
+    if plan["ask"] and plan["ask"]["kind"] != "count" or plan["parsed"].get("data_view") in ("both", "budget"):
+        message = _answer(plan, ref_records + pool, message)
     if ref_records and not pool:
         notes = [n for n in notes if not n.startswith("No properties matched")]
     task = _task(plan, "list", None, ref_records + selected, "result", plan["radius"], plan["count"],
@@ -1376,7 +1596,7 @@ def _execute_location(req: AskAIRequest, plan: dict):
     origin = info.get("origin")
     full = _complete_pool(pool, anchors=ref_records, origin=(origin["lat"], origin["lng"]) if origin else None, exclude=ref_keys)
     selection = _selection_payload(plan, full, selected, ref_keys[0] if len(ref_keys) == 1 else None, ref_keys)
-    response = {"intent": "search", "results": ref_records + selected, "unresolved": [], **task, **financials, **selection}
+    response = {"intent": "search", "message": message, "results": ref_records + selected, "unresolved": [], **task, **financials, **selection}
     if ref_records:
         response["references"] = ref_records
         _mark_references(response, ref_keys)
@@ -1386,7 +1606,7 @@ def _execute_location(req: AskAIRequest, plan: dict):
 def _reference_response(req: AskAIRequest, plan: dict, kind: str, refs: list, pool: list, radius: float,
                         unsupported: list, applied: list, metric_applied: list, unresolved: list,
                         extra_warnings: list, extra_notes: list):
-    selected = list(pool)
+    selected = list(pool)[:MAX_SELECTED]
     ref_keys = [str(r["PropertyBizKey"]) for r in refs]
     keys = ref_keys + [str(p["PropertyBizKey"]) for p in selected]
     comparison = None
@@ -1440,6 +1660,16 @@ def _execute(req: AskAIRequest, plan: dict):
     if plan["operation"] in context_service.STATE_OPERATIONS:
         return _execute_state_operation(req, plan)
 
+    if plan["ask"] and plan["ask"]["kind"] == "groups":
+        text = answer_service.answer(plan["ask"], [])
+        if text and plan["ctx"] and context_service.has_selection(plan["ctx"]):
+            plan["operation"] = "analyze"
+            plan["decision"] = {"use": "state", "new_topic": False, "refine": False, "operation": "analyze"}
+            return _execute_state_operation(req, plan)
+        if text:
+            return _finalize({"intent": "search", "message": text, "markers": [], "table": {"columns": [], "rows": []},
+                              "task": {"id": task_id, "kind": "list", "notes": []}}, req, plan, [], [])
+
     if intent == "unknown":
         return _finalize(_unknown_response(task_id, parsed, generic_message), req, plan, [], [])
 
@@ -1467,19 +1697,29 @@ def _execute(req: AskAIRequest, plan: dict):
             if not pool:
                 message = "No properties matched your current filters. Try expanding the location or adjusting your criteria."
                 return _empty_response(plan, req, "no_results", message, intent)
-            rows = _initial_selection(plan, pool, False)
+            rows = _initial_selection(plan, pool, False, listing=True)
             keys = [str(r["PropertyBizKey"]) for r in rows]
             financials, fin_notes = _financial_bundle(keys, view, req)
             applied_all = listing["applied_constraints"] + listing["metric_constraints_applied"]
             notes = _task_notes(count, len(pool), None, applied_all, unsupported) + fin_notes
-            if len(pool) > len(rows):
-                notes.append(f"{len(pool)} properties matched; the first {len(rows)} are selected. Tick others to add them.")
+            filters = followup_service.spoken(listing["applied_constraints"], listing["metric_constraints_applied"])
+            message = f"Found {_properties(len(pool))}{f' ({filters})' if filters else ''}."
+            if count and len(pool) > len(rows):
+                message = f"Showing {len(rows)} of {_properties(len(pool))}{f' ({filters})' if filters else ''}."
+            else:
+                message = _with_cap(message, len(pool), len(rows))
+            if plan["sort"]:
+                message += f" Sorted by {metric_service.sort_label(plan['sort'])}, {'lowest' if plan['sort']['direction'] == 'asc' else 'highest'} first."
+            if unsupported:
+                message += f" Not applied: {'; '.join(unsupported[:3])}."
+            if plan["ask"] and plan["ask"]["kind"] != "count" or parsed.get("data_view") in ("both", "budget"):
+                message = _answer(plan, pool, message)
             task = _task(
                 plan, "list", None, rows, "result", None, count,
                 listing["applied_constraints"], unsupported, notes, listing["metric_constraints_applied"],
             )
             selection = _selection_payload(plan, _complete_pool(pool), rows)
-            response = {"intent": "search", "results": rows, "unresolved": [], **task, **financials, **selection}
+            response = {"intent": "search", "message": message, "results": rows, "unresolved": [], **task, **financials, **selection}
             return _finalize(response, req, plan, [], keys, pool_keys=[str(r["PropertyBizKey"]) for r in pool])
 
     if intent != "list" and not names and not ctx_keys and not context_key:
@@ -1487,12 +1727,16 @@ def _execute(req: AskAIRequest, plan: dict):
 
     resolved = []
     unresolved = []
+    name_notes = []
     seen = set()
     for record in property_service.get_many(ctx_keys):
         resolved.append(record)
         seen.add(str(record["PropertyBizKey"]))
     for name in names:
         matches = property_service.search_by_name(name, limit=1)
+        if matches:
+            name_notes += _name_notes(name, matches[0])
+            plan["says"] = bool(name_notes)
         if matches and str(matches[0]["PropertyBizKey"]) not in seen:
             resolved.append(matches[0])
             seen.add(str(matches[0]["PropertyBizKey"]))
@@ -1518,13 +1762,19 @@ def _execute(req: AskAIRequest, plan: dict):
     wants_nearby = effective == "nearest" or radius is not None or plan["include_nearby"]
     driven = radius is not None
 
+    ask = plan["ask"]
+    if ask and names and len(resolved) == 1 and "property_key" not in ask:
+        ask["property_key"] = str(resolved[0]["PropertyBizKey"])
+
     if effective == "search" or (effective == "compare" and len(resolved) >= 2 and not wants_nearby):
-        chosen = resolved if effective == "compare" else resolved[:_selection_size()]
-        if effective == "compare":
-            chosen = resolved[:_selection_size()] if not ctx_keys else resolved
+        chosen = resolved[:MAX_SELECTED]
         subject = chosen[0] if len(chosen) == 1 else None
         biz_keys = [str(p["PropertyBizKey"]) for p in chosen]
         financials, fin_notes = _financial_bundle(biz_keys, view, req)
+        message = f"Comparing {_properties(len(chosen))}." if len(chosen) > 1 else f"Here is {chosen[0]['PropertyName']}."
+        if unresolved:
+            message += f" I couldn't find {_list_names(unresolved)}."
+        message = _answer(plan, chosen, " ".join([message] + name_notes))
         if effective == "compare":
             comparison = comparison_service.build_comparison(
                 biz_keys, fields=fields, ym_from=plan["ym_from"], ym_to=plan["ym_to"],
@@ -1535,12 +1785,12 @@ def _execute(req: AskAIRequest, plan: dict):
                 None, None, [], flagged, fin_notes,
             )
             selection = _selection_payload(plan, _named_pool(resolved), chosen)
-            response = {"intent": "compare", "comparison": comparison, "unresolved": unresolved, **task, **financials, **selection}
+            response = {"intent": "compare", "message": message, "comparison": comparison, "unresolved": unresolved, **task, **financials, **selection}
         else:
             others = [] if subject else chosen
             task = _task(plan, "search", subject, others, "result", None, None, [], flagged, fin_notes)
             selection = _selection_payload(plan, _named_pool(resolved), chosen)
-            response = {"intent": "search", "results": chosen, "unresolved": unresolved, **task, **financials, **selection}
+            response = {"intent": "search", "message": message, "results": chosen, "unresolved": unresolved, **task, **financials, **selection}
         return _finalize(response, req, plan, [], biz_keys)
 
     kind = "compare" if effective == "compare" else "nearest"
@@ -1581,7 +1831,7 @@ def _execute(req: AskAIRequest, plan: dict):
     selected = _initial_selection(plan, pool, driven)
     target_key = str(found["target"]["PropertyBizKey"])
     all_keys = [target_key] + [str(p["PropertyBizKey"]) for p in selected]
-    notes = _task_notes(count, len(pool), radius, found["applied"] + found["metric_applied"], unsupported)
+    notes = _task_notes(count, len(pool), radius, found["applied"] + found["metric_applied"], unsupported) + name_notes
     comparison = None
     if kind == "compare":
         comparison = comparison_service.build_comparison(
@@ -1606,6 +1856,17 @@ def _execute(req: AskAIRequest, plan: dict):
     }
     if comparison is not None:
         response["comparison"] = comparison
+    if selected:
+        filters = followup_service.spoken(found["applied"], found["metric_applied"])
+        where = f" within {radius:g} miles" if radius else ""
+        lead = f"Comparing {found['target']['PropertyName']} with" if kind == "compare" else f"Here is {found['target']['PropertyName']} and"
+        what = f"{'its ' if not radius and not filters else ''}{len(selected)} {'nearest ' if not radius else ''}{'property' if len(selected) == 1 else 'properties'}"
+        message = f"{lead} {what}{where}{f' ({filters})' if filters else ''}."
+        if radius:
+            message = _with_cap(message.replace(what, f"{len(pool)} {'property' if len(pool) == 1 else 'properties'}"), len(pool), len(selected), "closest")
+        if unsupported:
+            message += f" Not applied: {'; '.join(unsupported[:3])}."
+        response["message"] = _answer(plan, [found["target"]] + selected, " ".join([message] + name_notes))
     warnings = []
     if not pool:
         where = f" within {radius:g} miles" if radius else ""
@@ -1613,7 +1874,22 @@ def _execute(req: AskAIRequest, plan: dict):
             "code": "no_nearby",
             "message": f"No eligible properties were found{where} of the selected property.",
         })
-    return _finalize(response, req, plan, [target_key], all_keys, None, warnings, [str(p["PropertyBizKey"]) for p in pool])
+    # A follow-up filter narrows what this search found. Without a distance that is the few nearest properties, not
+    # the hundreds of others that were only ranked to find them.
+    scope = pool if driven else selected
+    return _finalize(response, req, plan, [target_key], all_keys, None, warnings, [str(p["PropertyBizKey"]) for p in scope])
+
+
+def _name_notes(typed: str, record: dict) -> list:
+    """Say so when a name was read differently from how it was typed, or when it fits more than one record."""
+    name = str(record["PropertyName"])
+    notes = []
+    if not selection_service._contiguous(selection_service.tokens(typed), selection_service.tokens(name)):
+        notes.append(f"I read “{typed}” as “{name}”.")
+    twins = property_service.same_name(record)
+    if twins:
+        notes.append(f"{len(twins) + 1} records are named “{name}”; this is one of them. The other{'s are' if len(twins) > 1 else ' is'} in the list below, unticked.")
+    return notes
 
 
 _SELECTION_ROLES = {"nearest": "nearby", "compare": "comparison", "list": "result", "search": "result"}

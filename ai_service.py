@@ -273,6 +273,10 @@ def _empty_result() -> dict:
         "operation": None,
         "edit_names": [],
         "with_names": [],
+        # Filled by followup_service: properties the question points to, and the figure it asks for.
+        "target_keys": [],
+        "ask": None,
+        "carry_over": False,
     }
 
 

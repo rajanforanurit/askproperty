@@ -84,6 +84,26 @@ RELATIVE_BASES = {"percent_of_subject", "percent_above_subject", "percent_below_
 
 MAX_METRIC_CONSTRAINTS = 5
 
+# Sorting also works on these columns, and on every line of the expense report ($ per unit).
+SORT_FIELDS = {"yearbuilt": "YearBuilt", "age": "YearBuilt", "distance": "distance_miles", "distancemiles": "distance_miles",
+               "propertyname": "PropertyName", "name": "PropertyName", "property": "PropertyName"}
+SORT_LABELS = {"YearBuilt": "year built", "distance_miles": "distance", "PropertyName": "name"}
+
+
+def _expense_lines() -> dict:
+    import financial_service
+    lines = {key: label.lower() for g in financial_service.EXPENSE_GROUPS for key, label in g["items"]}
+    lines.update({g["key"]: g["label"].lower() for g in financial_service.EXPENSE_GROUPS})
+    lines[financial_service.GRAND_TOTAL_KEY] = financial_service.GRAND_TOTAL_LABEL.lower()
+    return lines
+
+
+def sort_label(sort: dict) -> str:
+    key = sort["metric"]
+    if key in METRICS:
+        return METRICS[key]["label"].lower()
+    return SORT_LABELS.get(key) or f"{_expense_lines().get(key, key)} per unit"
+
 
 def _canon(value) -> str:
     return re.sub(r"[^a-z0-9]", "", str(value).lower())
@@ -199,7 +219,10 @@ def sanitize_metric_constraints(raw) -> tuple:
 def sanitize_sort(raw) -> tuple:
     if not isinstance(raw, dict):
         return None, []
-    key = resolve_metric(raw.get("metric"))
+    key = resolve_metric(raw.get("metric")) or SORT_FIELDS.get(_canon(raw.get("metric")))
+    if key is None:
+        wanted = _canon(raw.get("metric"))
+        key = next((k for k in _expense_lines() if wanted and wanted.removesuffix("perunit") in (_canon(k), _canon(k).removesuffix("expense"))), None)
     if key is None:
         label = str(raw.get("metric", "")).strip()
         return None, ([f"Sort metric '{label}' is not available"] if label else [])
@@ -216,7 +239,7 @@ def display_metrics(requested, constraints, sort, chart_metric=None) -> list:
     for constraint in constraints or []:
         if constraint["metric"] not in keys:
             keys.append(constraint["metric"])
-    if sort and sort["metric"] not in keys:
+    if sort and sort["metric"] in METRICS and sort["metric"] not in keys:
         keys.append(sort["metric"])
     if chart_metric and chart_metric not in keys:
         keys.append(chart_metric)
@@ -354,6 +377,19 @@ def apply_metric_constraints(df: pd.DataFrame, constraints: list, ym_from=None, 
 
 
 def apply_sort(df: pd.DataFrame, sort: Optional[dict], ym_from=None, ym_to=None, fallback: Optional[str] = None) -> pd.DataFrame:
+    if sort and sort["metric"] not in METRICS:
+        ascending = sort["direction"] == "asc"
+        if sort["metric"] in SORT_LABELS:
+            if sort["metric"] not in df.columns:
+                return df
+            values = df[sort["metric"]]
+            values = values.astype(str).str.lower() if sort["metric"] == "PropertyName" else pd.to_numeric(values, errors="coerce")
+        else:
+            import answer_service
+            found = answer_service.values_for(df["PropertyBizKey"].astype(str).tolist(), sort["metric"], True,
+                                              (ym_from, ym_to) if ym_from and ym_to else None)
+            values = df["PropertyBizKey"].astype(str).map(found)
+        return df.loc[values.sort_values(ascending=ascending, na_position="last", kind="mergesort").index]
     if sort:
         df, _, _ = ensure_metrics(df, [sort["metric"]], ym_from, ym_to)
         column = METRICS[sort["metric"]]["column"]

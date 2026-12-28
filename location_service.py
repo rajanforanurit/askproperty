@@ -544,7 +544,7 @@ SCOPE_LABEL = {"zip": "ZIP code", "city": "city", "zip_area": "ZIP code area"}
 
 
 def search(location_text: str, hint: Optional[str] = None, radius: Optional[float] = None,
-           constraint_fn=None, proximity: bool = False) -> dict:
+           constraint_fn=None, proximity: bool = False, known_origin: Optional[dict] = None) -> dict:
     """Run the location decision process.
 
     proximity=True means "near/around X": rank the closest properties, X need not be a property.
@@ -615,7 +615,11 @@ def search(location_text: str, hint: Optional[str] = None, radius: Optional[floa
         if len(matched) <= _MAX_ADDRESS_REFERENCES:
             info["matched_keys"] = [str(k) for k in matched["PropertyBizKey"].tolist()]
     elif radius or proximity or matched.empty:
-        found, level, geo_failed = resolve_origin(loc)
+        if known_origin:
+            # The conversation already knows where this place is: same point as before, and no second lookup.
+            found, level = known_origin, "address"
+        else:
+            found, level, geo_failed = resolve_origin(loc)
         if found:
             origin = (found["lat"], found["lng"])
             info["geocoder"] = "ok"
@@ -679,7 +683,7 @@ def search(location_text: str, hint: Optional[str] = None, radius: Optional[floa
                 )
             return finish("empty", f"No eligible properties were found within {used:g} miles of {loc['raw']}.{note}", [])
         if radius:
-            message = f"{len(near)} properties within {used:g} miles of {loc['raw']}.{note}"
+            message = f"{len(near)} {'property' if len(near) == 1 else 'properties'} within {used:g} miles of {loc['raw']}.{note}"
         else:
             message = f"Showing the {len(near)} closest properties to {loc['raw']} (within {used:g} miles), nearest first.{note}"
         return finish("nearby" if approximate else "exact", message, _records(near))
